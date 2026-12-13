@@ -761,8 +761,11 @@ void ApplyTheme(HWND h) {
     if (HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         if (auto fn = (SetAttrFn)GetProcAddress(dwm, "DwmSetWindowAttribute")) {
             BOOL dark = !lightApps;
-            fn(h, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+            if (FAILED(fn(h, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark)))) fn(h, 19, &dark, sizeof(dark));
+            int corner = 2;
+            fn(h, 33, &corner, sizeof(corner));
         }
+        FreeLibrary(dwm);
     }
     HINSTANCE inst = GetModuleHandleW(nullptr);
     auto icon = [&](bool light, int cx, int cy) {

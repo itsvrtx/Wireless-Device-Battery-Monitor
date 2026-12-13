@@ -325,6 +325,22 @@ void AddColumn(HWND list, int index, const wchar_t* title, int width) {
     SendMessageW(list, LVM_INSERTCOLUMNW, index, (LPARAM)&col);
 }
 
+void ApplyTheme(HWND h) {
+    DWORD v = 1, sz = sizeof(v);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz);
+    BOOL dark = v == 0;
+    if (HMODULE lib = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        using AttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        if (auto fn = reinterpret_cast<AttrFn>(GetProcAddress(lib, "DwmSetWindowAttribute"))) {
+            if (FAILED(fn(h, 20, &dark, sizeof(dark)))) fn(h, 19, &dark, sizeof(dark));
+            int corner = 2;
+            fn(h, 33, &corner, sizeof(corner));
+        }
+        FreeLibrary(lib);
+    }
+}
+
 void Create(HWND h, State& s) {
     const int dpi = GetDpiForWindow(h);
     NONCLIENTMETRICSW ncm{ sizeof(ncm) };
@@ -401,8 +417,12 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (!s) return DefWindowProcW(h, msg, wp, lp);
     switch (msg) {
         case WM_CREATE:
+            ApplyTheme(h);
             Create(h, *s);
             return 0;
+        case WM_SETTINGCHANGE:
+            if (lp && !lstrcmpW((LPCWSTR)lp, L"ImmersiveColorSet")) ApplyTheme(h);
+            break;
         case WM_CTLCOLORSTATIC:
             if ((HWND)lp == s->status) {
                 HDC dc = (HDC)wp;

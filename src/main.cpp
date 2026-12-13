@@ -836,7 +836,7 @@ HICON RenderIcon(const std::wstring& text, int barPct, Rgb textColor, Rgb barCol
     for (int y = S - barH; y < S; y++)
         for (int x = 0; x < S; x++) {
             if (x < fill) put(x, y, barColor, 255);
-            else put(x, y, g_lightTaskbar ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 }, 70);
+            else put(x, y, g_lightTaskbar ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 }, g_lightTaskbar ? 55 : 70);
         }
 
     SelectObject(dc, oldBmp);
@@ -862,6 +862,11 @@ Rgb Foreground() { return g_lightTaskbar ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 }
 
 Accent AccentFor(const DeviceStatus& s) { return g_brandColors ? BrandOf(s) : Accent::None; }
 
+Rgb SemanticRed() { return g_lightTaskbar ? Rgb{ 204, 34, 34 } : Rgb{ 235, 87, 87 }; }
+Rgb SemanticGreen() { return g_lightTaskbar ? Rgb{ 22, 138, 68 } : Rgb{ 76, 195, 138 }; }
+Rgb SemanticAmber() { return g_lightTaskbar ? Rgb{ 196, 114, 12 } : Rgb{ 230, 155, 56 }; }
+Rgb SemanticCharge() { return g_lightTaskbar ? Rgb{ 0, 103, 192 } : Rgb{ 88, 166, 255 }; }
+
 // glyph != 0: the device's symbol with the level as the bar, instead of the number (option, PR #1632).
 HICON IconFor(int pct, bool charging, bool dim, Accent accent, wchar_t glyph = 0, int low = LOW_BATTERY,
               const std::wstring& label = {}) {
@@ -869,14 +874,15 @@ HICON IconFor(int pct, bool charging, bool dim, Accent accent, wchar_t glyph = 0
     BrandColor bc = AccentColor(accent, g_lightTaskbar);
     const bool branded = accent != Accent::None;
     const Rgb brand{ bc.r, bc.g, bc.b };
+    const Rgb red = SemanticRed();
     // A branded device's digits (or symbol) carry the brand color and the bar shows the state: blue while
     // charging, red when low, else the brand color (no orange band).
-    Rgb bar = charging        ? Rgb{ 0, 170, 255 }
-            : pct <= low ? Rgb{ 232, 32, 48 }
-            : branded         ? brand
-            : pct <= 30       ? Rgb{ 255, 150, 0 }
-                              : Rgb{ 30, 190, 90 };
-    Rgb text = branded ? brand : (!charging && pct >= 0 && pct <= low) ? Rgb{ 240, 50, 60 } : fg;
+    Rgb bar = charging   ? SemanticCharge()
+            : pct <= low ? red
+            : branded    ? brand
+            : pct <= 30  ? SemanticAmber()
+                         : SemanticGreen();
+    Rgb text = branded ? brand : (!charging && pct >= 0 && pct <= low) ? red : fg;
     if (glyph) return RenderIcon(std::wstring(1, glyph), pct, branded ? brand : fg, bar, dim, true);
     std::wstring t = !label.empty() ? label : pct < 0 ? L"?" : std::to_wstring(pct);
     return RenderIcon(t, pct, text, bar, dim);
@@ -1155,7 +1161,7 @@ void UpdateMicIcon() {
         return;
     }
     int state = g_micState;
-    const Rgb red{ 232, 32, 48 }, green{ 30, 190, 90 };
+    const Rgb red = SemanticRed(), green = SemanticGreen();
     const std::wstring mic(1, (wchar_t)0xE720), micOff(1, (wchar_t)0xEC54);  // Microphone, MicOff
     HICON icon = state > 0 ? RenderIcon(micOff, 100, red, red, false, true)
                : state == 0 ? RenderIcon(mic, 100, Foreground(), green, false, true)
@@ -1271,7 +1277,7 @@ void UpdateMixerIcon(bool force = false) {
     app_volume::Snapshot s = app_volume::Get();
     int state = s.ready ? app_volume::TrayIconState(s.masterPresent, s.masterVolume, s.masterMuted) : INT_MAX;  // MAX: not read yet
     if (!force && g_mixerIconAdded && state == g_mixerIconState && s.deviceName == g_mixerIconDevice) return;
-    const Rgb red{ 232, 32, 48 };
+    const Rgb red = SemanticRed();
     HICON icon;
     std::wstring tip;
     if (state == INT_MAX) {
@@ -3008,7 +3014,6 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
     AppendMenuW(display, MF_STRING | (now_playing::Enabled() ? MF_CHECKED : 0), ID_NOW_PLAYING, T(L"Show what is playing on the taskbar"));
     now_playing::AddMenu(display, ID_NOW_PLAYING_FIRST);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)display, T(L"Display settings"));
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     // Language: automatic, every built-in or user-added language (in its own name), and a way to add one.
     i18n::Init();  // picks up language files added since the last time
