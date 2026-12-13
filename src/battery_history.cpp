@@ -1,13 +1,18 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "battery_history.h"
 #include "history_model.h"
 #include "demo_history.h"
 #include "runtime_estimate.h"
 #include "i18n.h"
 #include "memory_trim.h"
+#include "ui_motion.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <ctime>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -149,22 +154,96 @@ constexpr Palette kLight = {
 bool g_light = false;
 const Palette& P() { return g_light ? kLight : kDark; }
 
+constexpr UINT_PTR kAnimTimer = 1;
+constexpr DWORD kEnterTotalMs = 260;
+
 HWND g_hoverBtn = nullptr;
+std::map<HWND, double> g_btnHover;
+ULONGLONG g_enterTick = 0;
+ULONGLONG g_lastTick = 0;
+bool g_animTimer = false;
 WNDPROC g_origBtnProc = nullptr;
+
+bool StepHistoryMotion(ULONGLONG now) {
+    if (!ui_motion::AnimationsEnabled()) {
+        for (HWND b : { g_btn24, g_btn7, g_btn30, g_btnClear, g_btnDashboard })
+            if (b) g_btnHover[b] = (g_hoverBtn == b) ? 1.0 : 0.0;
+        g_enterTick = 0;
+        g_lastTick = 0;
+        return false;
+    }
+    double dt = g_lastTick ? std::clamp((now - g_lastTick) / 1000.0, 0.004, 0.05) : 0.016;
+    g_lastTick = now;
+    bool active = g_enterTick && (now - g_enterTick < kEnterTotalMs);
+    if (!active) g_enterTick = 0;
+    for (HWND b : { g_btn24, g_btn7, g_btn30, g_btnClear, g_btnDashboard }) {
+        if (!b) continue;
+        double& val = g_btnHover[b];
+        double target = (g_hoverBtn == b && IsWindowEnabled(b)) ? 1.0 : 0.0;
+        if (ui_motion::StepApproach(val, target, dt, target > 0.5 ? 24.0 : 15.0, 0.005)) {
+            active = true;
+            InvalidateRect(b, nullptr, FALSE);
+        }
+    }
+    return active;
+}
+
+void SyncHistoryTimer(HWND w) {
+    if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w) || !ui_motion::AnimationsEnabled()) {
+        if (g_animTimer) { KillTimer(w, kAnimTimer); g_animTimer = false; }
+        g_lastTick = 0;
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    bool need = g_enterTick && (now - g_enterTick < kEnterTotalMs);
+    for (HWND b : { g_btn24, g_btn7, g_btn30, g_btnClear, g_btnDashboard }) {
+        if (!b) continue;
+        double target = (g_hoverBtn == b && IsWindowEnabled(b)) ? 1.0 : 0.0;
+        if (std::abs(g_btnHover[b] - target) > 0.005) { need = true; break; }
+    }
+    if (need && !g_animTimer) {
+        if (!g_lastTick) g_lastTick = now;
+        SetTimer(w, kAnimTimer, 16, nullptr);
+        g_animTimer = true;
+    } else if (!need && g_animTimer) {
+        KillTimer(w, kAnimTimer);
+        g_animTimer = false;
+        g_lastTick = 0;
+    }
+}
+
+void TriggerHistoryEntrance(HWND w) {
+    if (ui_motion::AnimationsEnabled()) {
+        g_enterTick = GetTickCount64();
+        SyncHistoryTimer(w);
+    } else {
+        g_enterTick = 0;
+    }
+}
+
 LRESULT CALLBACK HistoryButtonProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_MOUSEMOVE) {
         if (g_hoverBtn != h) {
-            HWND prev = g_hoverBtn;
             g_hoverBtn = h;
             TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 };
             TrackMouseEvent(&t);
-            if (prev && IsWindow(prev)) InvalidateRect(prev, nullptr, FALSE);
-            InvalidateRect(h, nullptr, FALSE);
+            if (!ui_motion::AnimationsEnabled()) {
+                StepHistoryMotion(GetTickCount64());
+                for (HWND b : { g_btn24, g_btn7, g_btn30, g_btnClear, g_btnDashboard })
+                    if (b) InvalidateRect(b, nullptr, FALSE);
+            } else {
+                SyncHistoryTimer(GetParent(h));
+            }
         }
     } else if (msg == WM_MOUSELEAVE) {
         if (g_hoverBtn == h) {
             g_hoverBtn = nullptr;
-            InvalidateRect(h, nullptr, FALSE);
+            if (!ui_motion::AnimationsEnabled()) {
+                StepHistoryMotion(GetTickCount64());
+                InvalidateRect(h, nullptr, FALSE);
+            } else {
+                SyncHistoryTimer(GetParent(h));
+            }
         }
     }
     return CallWindowProcW(g_origBtnProc, h, msg, wp, lp);
@@ -299,10 +378,16 @@ void DrawHistoryButton(const DRAWITEMSTRUCT* item) {
                         (item->CtlID == k7Days && g_days == 7) ||
                         (item->CtlID == k30Days && g_days == 30);
     const bool clear = item->CtlID == kClear;
-    const COLORREF background = disabled ? P().bg : down ? P().btnDown :
-                                active ? P().btnActive : hovered ? P().btnHover : P().panel;
-    const COLORREF outline = disabled ? P().grid : (active || focused) ? P().blue : P().border;
-    const COLORREF textColor = disabled ? P().btnDisabledText : clear ? P().red : (active || hovered) ? P().text : P().muted;
+    double hoverAmt = disabled ? 0.0 : std::clamp(g_btnHover[item->hwndItem], 0.0, 1.0);
+    COLORREF baseBg = active ? P().btnActive : P().panel;
+    COLORREF background = disabled ? P().bg : down ? P().btnDown
+                        : ui_motion::BlendColor(baseBg, P().btnHover, active ? 0.35 * hoverAmt : hoverAmt);
+    COLORREF outline = disabled ? P().grid : (active || focused) ? P().blue
+                     : ui_motion::BlendColor(P().border, P().text, 0.16 * hoverAmt);
+    COLORREF restText = clear ? P().red : active ? P().text : P().muted;
+    COLORREF textColor = disabled ? P().btnDisabledText
+                       : clear ? P().red
+                       : ui_motion::BlendColor(restText, P().text, hoverAmt);
     HBRUSH corners = CreateSolidBrush(P().bg);  // behind the rounded corners, instead of the button's white
     FillRect(item->hDC, &item->rcItem, corners);
     DeleteObject(corners);
@@ -325,13 +410,15 @@ void DrawHistoryButton(const DRAWITEMSTRUCT* item) {
     // The blue border above is the keyboard-focus indicator, so DrawFocusRect is not needed.
 }
 
-void DrawStat(HWND w, HDC dc, const RECT& r, const wchar_t* title,
-              const std::wstring& value, COLORREF valueColor) {
-    RoundedPanel(dc, r, P().panel, P().border, Ui(w, 12));
+void DrawStat(HWND w, HDC dc, RECT r, const wchar_t* title,
+              const std::wstring& value, COLORREF valueColor, double enter) {
+    OffsetRect(&r, 0, static_cast<int>(std::lround(Ui(w, 6) * (1.0 - enter))));
+    auto fade = [&](COLORREF c) { return enter >= 0.999 ? c : ui_motion::BlendColor(P().bg, c, enter); };
+    RoundedPanel(dc, r, fade(P().panel), fade(P().border), Ui(w, 12));
     const int pad = Ui(w, 16);
-    Label(dc, T(title), RECT{r.left + pad, r.top + Ui(w, 8), r.right - pad, r.top + Ui(w, 32)}, P().muted);
+    Label(dc, T(title), RECT{r.left + pad, r.top + Ui(w, 8), r.right - pad, r.top + Ui(w, 32)}, fade(P().muted));
     HFONT old = static_cast<HFONT>(SelectObject(dc, g_uiValue ? g_uiValue : GetStockObject(DEFAULT_GUI_FONT)));
-    Label(dc, value, RECT{r.left + pad, r.top + Ui(w, 36), r.right - pad, r.bottom - Ui(w, 8)}, valueColor);
+    Label(dc, value, RECT{r.left + pad, r.top + Ui(w, 36), r.right - pad, r.bottom - Ui(w, 8)}, fade(valueColor));
     SelectObject(dc, old);
 }
 
@@ -382,6 +469,14 @@ void Paint(HWND w) {
               RECT{margin, Ui(w, 112), width - margin, Ui(w, 136)}, P().muted);
     }
 
+    const ULONGLONG nowTick = GetTickCount64();
+    const bool animOn = ui_motion::AnimationsEnabled();
+    const double enterElapsed = g_enterTick && animOn ? static_cast<double>(nowTick - g_enterTick) : 1000.0;
+    auto staggerFor = [&](int idx) {
+        return (g_enterTick && animOn) ? ui_motion::StaggerProgress(enterElapsed, idx) : 1.0;
+    };
+    const double curveSweep = (g_enterTick && animOn) ? ui_motion::EaseSettle(enterElapsed / 240.0) : 1.0;
+
     const int gap = Ui(w, 12);
     const int cardsAvailable = width - 2 * margin - 4 * gap;
     const int cardWidth = cardsAvailable / 5;
@@ -402,14 +497,17 @@ void Paint(HWND w) {
     const wchar_t* headings[] = {L"Latest", L"Lowest", L"Highest", L"Change", L"Readings"};
     for (int i = 0; i < 5; ++i) {
         const int x = margin + i * (cardWidth + gap);
-        RECT card{x, Ui(w, 148), x + cardWidth, Ui(w, 224)};
-        DrawStat(w, dc, card, headings[i], values[i], i == 3 ? deltaColor : i == 0 ? P().blue : P().text);
+        RECT card{x, Ui(w, 144), x + cardWidth, Ui(w, 224)};
+        DrawStat(w, dc, card, headings[i], values[i], i == 3 ? deltaColor : i == 0 ? P().blue : P().text, staggerFor(i));
     }
 
-    RECT eta{margin, Ui(w, 237), width - margin, Ui(w, 318)};
-    RoundedPanel(dc, eta, P().panel, P().border, Ui(w, 12));
+    const double etaEnter = staggerFor(2);
+    auto fadeEta = [&](COLORREF c) { return etaEnter >= 0.999 ? c : ui_motion::BlendColor(P().bg, c, etaEnter); };
+    RECT eta{margin, Ui(w, 236), width - margin, Ui(w, 316)};
+    OffsetRect(&eta, 0, static_cast<int>(std::lround(Ui(w, 6) * (1.0 - etaEnter))));
+    RoundedPanel(dc, eta, fadeEta(P().panel), fadeEta(P().border), Ui(w, 12));
     Label(dc, T(L"Estimated time to empty"),
-          RECT{eta.left + Ui(w, 16), eta.top + Ui(w, 7), eta.right - Ui(w, 20), eta.top + Ui(w, 34)}, P().muted);
+          RECT{eta.left + Ui(w, 16), eta.top + Ui(w, 8), eta.right - Ui(w, 20), eta.top + Ui(w, 32)}, fadeEta(P().muted));
     std::wstring etaValue, etaDetails;
     COLORREF etaColor = P().blue;
     switch (forecast.state) {
@@ -441,23 +539,26 @@ void Paint(HWND w) {
     saved = static_cast<HFONT>(SelectObject(dc, g_uiValue ? g_uiValue : GetStockObject(DEFAULT_GUI_FONT)));
     // The estimate gets its own second line and does not compete for space with the heading.
     Label(dc, etaValue, RECT{eta.left + Ui(w, 16), eta.top + Ui(w, 34),
-                              eta.left + (eta.right - eta.left) / 2 - Ui(w, 8), eta.bottom - Ui(w, 7)}, etaColor);
+                              eta.left + (eta.right - eta.left) / 2 - Ui(w, 8), eta.bottom - Ui(w, 8)}, fadeEta(etaColor));
     SelectObject(dc, saved);
     // Rate and method notes in the right half, avoiding truncation on smaller windows.
-    Label(dc, etaDetails, RECT{eta.left + (eta.right - eta.left) / 2, eta.top + Ui(w, 43),
-                               eta.right - Ui(w, 16), eta.bottom - Ui(w, 5)}, P().muted);
+    Label(dc, etaDetails, RECT{eta.left + (eta.right - eta.left) / 2, eta.top + Ui(w, 42),
+                               eta.right - Ui(w, 16), eta.bottom - Ui(w, 6)}, fadeEta(P().muted));
 
-    RECT panel{margin, Ui(w, 332), width - margin, height - Ui(w, 22)};
+    const double chartEnter = staggerFor(3);
+    auto fadeChart = [&](COLORREF c) { return chartEnter >= 0.999 ? c : ui_motion::BlendColor(P().bg, c, chartEnter); };
+    RECT panel{margin, Ui(w, 332), width - margin, height - Ui(w, 24)};
+    OffsetRect(&panel, 0, static_cast<int>(std::lround(Ui(w, 6) * (1.0 - chartEnter))));
     if (panel.bottom > panel.top + Ui(w, 140)) {
-        RoundedPanel(dc, panel, P().panel, P().border, Ui(w, 14));
+        RoundedPanel(dc, panel, fadeChart(P().panel), fadeChart(P().border), Ui(w, 14));
         Label(dc, T(L"Blue: recorded battery; green: measured increase"),
-              RECT{panel.left + Ui(w, 18), panel.top + Ui(w, 8), panel.right - Ui(w, 12), panel.top + Ui(w, 42)}, P().muted);
-        RECT plot{panel.left + Ui(w, 78), panel.top + Ui(w, 53),
-                  panel.right - Ui(w, 21), panel.bottom - Ui(w, 61)};
+              RECT{panel.left + Ui(w, 16), panel.top + Ui(w, 8), panel.right - Ui(w, 16), panel.top + Ui(w, 40)}, fadeChart(P().muted));
+        RECT plot{panel.left + Ui(w, 76), panel.top + Ui(w, 48),
+                  panel.right - Ui(w, 20), panel.bottom - Ui(w, 60)};
         if (plot.right - plot.left > Ui(w, 120) && plot.bottom - plot.top > Ui(w, 68)) {
-            RoundedPanel(dc, plot, P().chart, P().grid, Ui(w, 8));
+            RoundedPanel(dc, plot, fadeChart(P().chart), fadeChart(P().grid), Ui(w, 8));
             const int graphW = plot.right - plot.left, graphH = plot.bottom - plot.top;
-            HPEN grid = CreatePen(PS_SOLID, 1, P().grid);
+            HPEN grid = CreatePen(PS_SOLID, 1, fadeChart(P().grid));
             HPEN oldPen = static_cast<HPEN>(SelectObject(dc, grid));
             for (int i = 0; i <= 4; ++i) {
                 const int y = plot.top + graphH * i / 4;
@@ -465,8 +566,8 @@ void Paint(HWND w) {
                 LineTo(dc, plot.right, y);
                 // The label gutter is wide enough for 100%, including DPI scaling.
                 Label(dc, std::to_wstring(100 - i * 25) + L"%",
-                      RECT{panel.left + Ui(w, 9), y - Ui(w, 13), plot.left - Ui(w, 10), y + Ui(w, 13)},
-                      P().muted, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                      RECT{panel.left + Ui(w, 8), y - Ui(w, 12), plot.left - Ui(w, 10), y + Ui(w, 12)},
+                      fadeChart(P().muted), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
                 const int x = plot.left + graphW * i / 4;
                 MoveToEx(dc, x, plot.top, nullptr);
                 LineTo(dc, x, plot.bottom);
@@ -479,6 +580,7 @@ void Paint(HWND w) {
                 HPEN increasePen = CreatePen(PS_SOLID, Ui(w, 2), P().green);
                 const int64_t since = now - static_cast<int64_t>(g_days) * kSecondsPerDay;
                 const int64_t span = static_cast<int64_t>(g_days) * kSecondsPerDay;
+                const int sweepRight = plot.left + static_cast<int>(std::lround(graphW * curveSweep));
                 int previousX = 0, previousY = 0, previousLevel = -1;
                 int64_t previousTime = -1;
                 for (size_t i = 0; i < points.size(); ++i) {
@@ -487,6 +589,7 @@ void Paint(HWND w) {
                         std::max<int64_t>(0, sample.timestamp - since) / span);
                     const int y = plot.bottom - graphH * sample.percent / 100;
                     x = std::max(static_cast<int>(plot.left), std::min(x, static_cast<int>(plot.right)));
+                    if (x > sweepRight) break;
                     const bool joined = previousTime >= 0 && sample.timestamp > previousTime &&
                         sample.timestamp - previousTime <= kMaxConnectedGap &&
                         std::abs(sample.percent - previousLevel) <= 25;
@@ -499,7 +602,18 @@ void Paint(HWND w) {
                     }
                     // Sparse markers at 30 days avoid a heavy dotted line.
                     if (i + 1 == points.size() || points.size() <= 70 || i % 10 == 0) {
-                        HBRUSH dot = CreateSolidBrush(rising ? P().green : P().blue);
+                        const COLORREF dotCol = rising ? P().green : P().blue;
+                        if (i + 1 == points.size()) {
+                            HBRUSH halo = CreateSolidBrush(ui_motion::BlendColor(P().chart, dotCol, 0.28));
+                            HGDIOBJ oldP = SelectObject(dc, GetStockObject(NULL_PEN));
+                            HGDIOBJ oldB = SelectObject(dc, halo);
+                            const int hr = Ui(w, 7);
+                            Ellipse(dc, x - hr, y - hr, x + hr + 1, y + hr + 1);
+                            SelectObject(dc, oldB);
+                            SelectObject(dc, oldP);
+                            DeleteObject(halo);
+                        }
+                        HBRUSH dot = CreateSolidBrush(dotCol);
                         HGDIOBJ oldP = SelectObject(dc, GetStockObject(NULL_PEN));
                         HGDIOBJ oldB = SelectObject(dc, dot);
                         const int radius = Ui(w, i + 1 == points.size() ? 4 : 2);
@@ -516,16 +630,16 @@ void Paint(HWND w) {
             } else {
                 Label(dc, T(L"No readings in this period"),
                       RECT{plot.left + Ui(w, 10), plot.top, plot.right - Ui(w, 10), plot.bottom},
-                      P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                      fadeChart(P().muted), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
             }
             const std::wstring start = g_days == 1 ? std::wstring(T(L"24h ago")) :
                 TF(L"{days} days ago", {{L"days", std::to_wstring(g_days)}});
-            Label(dc, start, RECT{plot.left, plot.bottom + Ui(w, 5), plot.left + Ui(w, 160), plot.bottom + Ui(w, 31)}, P().muted);
-            Label(dc, T(L"Now"), RECT{plot.right - Ui(w, 65), plot.bottom + Ui(w, 5),
-                                      plot.right, plot.bottom + Ui(w, 31)}, P().muted, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            Label(dc, start, RECT{plot.left, plot.bottom + Ui(w, 4), plot.left + Ui(w, 160), plot.bottom + Ui(w, 30)}, fadeChart(P().muted));
+            Label(dc, T(L"Now"), RECT{plot.right - Ui(w, 65), plot.bottom + Ui(w, 4),
+                                      plot.right, plot.bottom + Ui(w, 30)}, fadeChart(P().muted), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             Label(dc, T(L"Trend estimates are approximate; missing samples are not inferred."),
-                  RECT{plot.left, plot.bottom + Ui(w, 31), plot.right, plot.bottom + Ui(w, 57)},
-                  P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                  RECT{plot.left, plot.bottom + Ui(w, 30), plot.right, plot.bottom + Ui(w, 56)},
+                  fadeChart(P().muted), DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
     }
     SelectObject(dc, oldFont);
@@ -597,17 +711,28 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             for (HWND b : {g_btn24, g_btn7, g_btn30, g_btnClear, g_btnDashboard}) {
                 SetControlFont(b);
                 AttachButtonHover(b);
+                if (b) g_btnHover[b] = 0.0;
             }
             EnableWindow(g_btnClear, g_demo ? FALSE : TRUE);
             Layout(w);
+            TriggerHistoryEntrance(w);
             return 0;
         }
+        case WM_TIMER:
+            if (wp == kAnimTimer) {
+                bool wasEntering = g_enterTick != 0;
+                StepHistoryMotion(GetTickCount64());
+                SyncHistoryTimer(w);
+                if (wasEntering) InvalidateRect(w, nullptr, FALSE);
+            }
+            return 0;
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lp);
             if (info) { info->ptMinTrackSize.x = Ui(w, 880); info->ptMinTrackSize.y = Ui(w, 620); }
             return 0;
         }
-        case WM_SIZE: Layout(w); InvalidateRect(w, nullptr, TRUE); return 0;
+        case WM_SIZE: Layout(w); SyncHistoryTimer(w); InvalidateRect(w, nullptr, TRUE); return 0;
+        case WM_SHOWWINDOW: SyncHistoryTimer(w); break;
         case WM_DRAWITEM:
             if (lp && reinterpret_cast<DRAWITEMSTRUCT*>(lp)->CtlType == ODT_BUTTON) {
                 DrawHistoryButton(reinterpret_cast<DRAWITEMSTRUCT*>(lp));
@@ -616,9 +741,9 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_COMMAND:
             switch (LOWORD(wp)) {
-                case k24Hours: g_days = 1; break;
-                case k7Days:   g_days = 7; break;
-                case k30Days:  g_days = 30; break;
+                case k24Hours: g_days = 1; TriggerHistoryEntrance(w); break;
+                case k7Days:   g_days = 7; TriggerHistoryEntrance(w); break;
+                case k30Days:  g_days = 30; TriggerHistoryEntrance(w); break;
                 case kDashboard:
                     if (g_openDashboard) {
                         const std::wstring key = g_key;  // the viewer's state goes with the window
@@ -642,8 +767,12 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND: return 1;
         case WM_CLOSE: DestroyWindow(w); return 0;
         case WM_DESTROY:
+            if (g_animTimer) { KillTimer(w, kAnimTimer); g_animTimer = false; }
             g_view = nullptr;
             g_hoverBtn = nullptr;
+            g_btnHover.clear();
+            g_enterTick = 0;
+            g_lastTick = 0;
             g_btn24 = g_btn7 = g_btn30 = g_btnClear = g_btnDashboard = nullptr;
             DestroyHistoryFonts();
             memory_trim::Soon();
@@ -774,6 +903,7 @@ void Show(HWND owner, const std::wstring& key, const std::wstring& displayName) 
         SetWindowTextW(g_view, title.c_str());
         ShowWindow(g_view, SW_RESTORE);
         SetForegroundWindow(g_view);
+        TriggerHistoryEntrance(g_view);
         InvalidateRect(g_view, nullptr, TRUE);
         return;
     }

@@ -1,3 +1,6 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "widget.h"
 
 #include <cctype>
@@ -9,6 +12,7 @@
 
 #include "i18n.h"
 #include "icon_image.h"
+#include "ui_motion.h"
 
 #include <cstdint>
 #include <map>
@@ -29,20 +33,9 @@ HWND g_wnd, g_taskbar, g_notify, g_rebar;
 bool g_chartOn = true;  // the hover card's 24-hour chart (menu option)
 UINT g_clickMsg, g_hoverMsg;
 bool g_light;
-struct HoverAnim {
-    bool target = false;
-    double value = 0.0;
-    double start = 0.0;
-    ULONGLONG startTick = 0;
-};
-HoverAnim g_hoverAnim;
+ui_motion::Tween g_hoverAnim;
 std::uint64_t g_layoutVersion = 1;
 void InvalidateLayoutCache() { ++g_layoutVersion; }
-double EaseOutCubic(double t) {
-    t = std::clamp(t, 0.0, 1.0);
-    double u = 1.0 - t;
-    return 1.0 - u * u * u;
-}
 bool g_background;  // opaque rounded plate behind the text, for transparent / restyled taskbars
 bool g_showPercentSign = true;  // '%' after numeric levels (menu option, PR #1386)
 widget::Style g_style = widget::Style::Icon;  // icon + %, compact (icon above %, PR #525) or ring (PR #110)
@@ -110,7 +103,7 @@ ULONGLONG g_lastValidFinderPlacement = 0;
 // left of its taskbar's clock. The primary strip above is unchanged, and with one monitor none exist.
 struct Mirror {
     HWND bar = nullptr, wnd = nullptr;
-    HoverAnim hoverAnim;
+    ui_motion::Tween hoverAnim;
     bool painted = false;
     SIZE size{};
     int dpi = 0;
@@ -1373,11 +1366,13 @@ void DrawStripPieces(Canvas& cv, const std::vector<Piece>& pieces, const std::ve
         }
         if (p.charging) {
             Rgb green = g_light ? Rgb{ 0, 160, 40 } : Rgb{ 30, 230, 80 };
-            double t = (GetTickCount64() % 2400) / 2400.0;
-            int head = t < 0.5 ? (int)(p.m.h * t * 2) : p.m.h;
-            int tail = t < 0.5 ? 0 : (int)(p.m.h * (t - 0.5) * 2);
+            double t = (GetTickCount64() % 2200) / 2200.0;
+            double up = t < 0.5 ? ui_motion::EaseSettle(t * 2.0) : 1.0;
+            double clear = t < 0.5 ? 0.0 : ui_motion::EaseSettle((t - 0.5) * 2.0);
+            int head = (int)std::lround(p.m.h * up);
+            int tail = (int)std::lround(p.m.h * clear);
             cv.Draw(p.m, xs[i], ys[i], p.color, p.alpha * 80 / 100);
-            cv.Draw(p.m, xs[i], ys[i], green, p.alpha, p.m.h - tail, p.m.h - head);
+            if (head > tail) cv.Draw(p.m, xs[i], ys[i], green, p.alpha, p.m.h - tail, p.m.h - head);
         } else if (!p.rgba.empty()) {
             for (int yy = 0; yy < p.m.h; yy++)
                 for (int xx = 0; xx < p.m.w; xx++) {
@@ -1971,24 +1966,24 @@ HWND g_cardStrip;      // strip the card was opened from (primary or a mirror)
 int g_hoverItem = -1;  // device under the mouse
 constexpr int kCardMessage = -2;
 constexpr UINT_PTR kCardTimer = 1;
-constexpr UINT_PTR kChargeTimer = 2;  // repaints the charging fill animation every 100 ms
+constexpr UINT_PTR kChargeTimer = 2;  // repaints the charging fill animation while active
 constexpr UINT_PTR kFinderTimer = 3;  // MyFinder: follow the bar every 125 ms
 constexpr UINT_PTR kHoverTimer = 4;   // hover plate fade on primary / mirror strip
 constexpr UINT_PTR kCardFadeTimer = 1;  // timer on g_card window
 constexpr UINT kCardDelayMs = 400;
-constexpr DWORD kHoverFadeMs = 140;
-constexpr DWORD kCardFadeInMs = 160;
-constexpr DWORD kCardFadeOutMs = 120;
+constexpr DWORD kCardFadeInMs = ui_motion::kOpenMs;
+constexpr DWORD kCardFadeOutMs = ui_motion::kCloseMs;
+constexpr DWORD kCardGlideMs = 140;
 const wchar_t* kCardClass = L"WirelessBatteryCard";
 
 HBITMAP g_cardBmp = nullptr;
 SIZE g_cardSize{};
 POINT g_cardPos{};
-BYTE g_cardAlpha = 0;
-BYTE g_cardStartAlpha = 0;
-BYTE g_cardTargetAlpha = 0;
-ULONGLONG g_cardAnimStart = 0;
-DWORD g_cardAnimDur = 0;
+POINT g_cardStartPos{};
+POINT g_cardTargetPos{};
+POINT g_cardSlide{};
+ui_motion::Tween g_cardAlphaTween;
+ui_motion::Tween g_cardMoveTween;
 
 void FreeCardBitmap() {
     if (g_cardBmp) {
@@ -1998,8 +1993,18 @@ void FreeCardBitmap() {
     g_cardSize = {};
 }
 
-bool PresentCardAlpha(BYTE alpha) {
+bool PresentCardFrame() {
     if (!g_card || !g_cardBmp || g_cardSize.cx <= 0 || g_cardSize.cy <= 0) return false;
+    double mv = g_cardMoveTween.value;
+    int px = (int)std::lround(ui_motion::Lerp((double)g_cardStartPos.x, (double)g_cardTargetPos.x, mv));
+    int py = (int)std::lround(ui_motion::Lerp((double)g_cardStartPos.y, (double)g_cardTargetPos.y, mv));
+    double a = g_cardAlphaTween.value;
+    // Directional emerge on open, subtle retreat toward the taskbar on close.
+    double offsetScale = g_cardAlphaTween.target > 0.5 ? (1.0 - a) : (0.45 * (1.0 - a));
+    px += (int)std::lround(g_cardSlide.x * offsetScale);
+    py += (int)std::lround(g_cardSlide.y * offsetScale);
+    g_cardPos = { px, py };
+    BYTE alpha = (BYTE)std::clamp<int>((int)std::lround(a * 255.0), 0, 255);
     HDC screen = GetDC(nullptr);
     HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
     bool ok = false;
@@ -2020,23 +2025,21 @@ LRESULT CALLBACK CardProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_TIMER:
             if (wp == kCardFadeTimer) {
-                double t = g_cardAnimDur ? (double)(GetTickCount64() - g_cardAnimStart) / g_cardAnimDur : 1.0;
-                if (t >= 1.0) {
-                    g_cardAlpha = g_cardTargetAlpha;
-                    KillTimer(h, kCardFadeTimer);
-                } else {
-                    double e = EaseOutCubic(t);
-                    g_cardAlpha = (BYTE)std::clamp<int>(
-                        (int)std::lround(g_cardStartAlpha + ((int)g_cardTargetAlpha - (int)g_cardStartAlpha) * e), 0, 255);
+                ULONGLONG now = GetTickCount64();
+                bool activeA = g_cardAlphaTween.Step(now);
+                bool activeM = g_cardMoveTween.Step(now);
+                PresentCardFrame();
+                if (!activeA && !activeM) KillTimer(h, kCardFadeTimer);
+                if (!g_cardAlphaTween.active && g_cardAlphaTween.target == 0.0 && g_cardAlphaTween.value <= 0.001) {
+                    ShowWindow(h, SW_HIDE);
                 }
-                PresentCardAlpha(g_cardAlpha);
-                if (g_cardAlpha == 0 && g_cardTargetAlpha == 0) ShowWindow(h, SW_HIDE);
             }
             return 0;
         case WM_DESTROY:
             KillTimer(h, kCardFadeTimer);
             FreeCardBitmap();
-            g_cardAlpha = g_cardStartAlpha = g_cardTargetAlpha = 0;
+            g_cardAlphaTween.Snap(0.0);
+            g_cardMoveTween.Snap(1.0);
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -2107,17 +2110,20 @@ std::wstring Fit(std::wstring s, HFONT font, int maxW) {
 void HideCard() {
     g_cardItem = -1;
     if (!g_card || !IsWindowVisible(g_card)) return;
-    if (!g_cardBmp || g_cardAlpha == 0) {
+    if (!g_cardBmp || g_cardAlphaTween.value <= 0.001) {
         KillTimer(g_card, kCardFadeTimer);
+        g_cardAlphaTween.Snap(0.0);
         ShowWindow(g_card, SW_HIDE);
         return;
     }
-    if (g_cardTargetAlpha == 0) return;
-    g_cardStartAlpha = g_cardAlpha;
-    g_cardTargetAlpha = 0;
-    g_cardAnimStart = GetTickCount64();
-    g_cardAnimDur = kCardFadeOutMs;
-    SetTimer(g_card, kCardFadeTimer, 16, nullptr);
+    if (g_cardAlphaTween.target == 0.0) return;
+    if (g_cardAlphaTween.SetTarget(0.0, kCardFadeOutMs, GetTickCount64(), true, ui_motion::AnimationsEnabled())) {
+        SetTimer(g_card, kCardFadeTimer, 16, nullptr);
+    } else {
+        KillTimer(g_card, kCardFadeTimer);
+        PresentCardFrame();
+        ShowWindow(g_card, SW_HIDE);
+    }
 }
 
 void ShowCard(HWND strip, int item) {
@@ -2327,6 +2333,7 @@ void ShowCard(HWND strip, int item) {
             line(X(0), Y(chartNow), X(future), Y(endPct), 95, true, false);
             disc(X(future), Y(endPct), Px(2), 140);
         }
+        disc(X(0), Y(chartNow), Px(2) + 2, 48);    // subtle outer halo around "Now"
         disc(X(0), Y(chartNow), Px(2) + 1, 255);  // the current level
         // axis labels: "24h ago" at the left, "Now" under the marker, the time to empty at the right
         lines.push_back({ std::move(axisLeft), muted, cx, axisY });
@@ -2350,13 +2357,19 @@ void ShowCard(HWND strip, int item) {
     GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mi);
     const RECT& mon = mi.rcMonitor;
     int gap = Px(8), x, top;
+    const int slideDist = Px(6);
+    POINT slideVec{ 0, slideDist };
     bool vertical = br.bottom - br.top > br.right - br.left;
     if (vertical) {
         top = (ir.top + ir.bottom) / 2 - H / 2;
-        x = br.left - mon.left < mon.right - br.right ? br.right + gap : br.left - gap - W;
+        bool onLeft = br.left - mon.left < mon.right - br.right;
+        x = onLeft ? br.right + gap : br.left - gap - W;
+        slideVec = { onLeft ? -slideDist : slideDist, 0 };
     } else {
         x = (ir.left + ir.right) / 2 - W / 2;
-        top = br.top - mon.top > mon.bottom - br.bottom ? br.top - gap - H : br.bottom + gap;
+        bool above = br.top - mon.top > mon.bottom - br.bottom;
+        top = above ? br.top - gap - H : br.bottom + gap;
+        slideVec = { 0, above ? slideDist : -slideDist };
     }
     x = std::max((int)mon.left + gap, std::min(x, (int)mon.right - gap - W));
     top = std::max((int)mon.top + gap, std::min(top, (int)mon.bottom - gap - H));
@@ -2373,7 +2386,6 @@ void ShowCard(HWND strip, int item) {
         FreeCardBitmap();
         g_cardBmp = bmp;
         g_cardSize = { W, H };
-        g_cardPos = { x, top };
     } else {
         if (bmp) DeleteObject(bmp);
         if (mem) DeleteDC(mem);
@@ -2383,32 +2395,38 @@ void ShowCard(HWND strip, int item) {
     DeleteDC(mem);
     ReleaseDC(nullptr, screen);
 
-    const bool wasVisible = IsWindowVisible(g_card) != FALSE;
-    if (!wasVisible || g_cardAlpha == 0) {
-        g_cardAlpha = 0;
-        g_cardStartAlpha = 0;
-        g_cardTargetAlpha = 255;
-        g_cardAnimStart = GetTickCount64();
-        g_cardAnimDur = kCardFadeInMs;
-        PresentCardAlpha(0);
+    const ULONGLONG now = GetTickCount64();
+    const bool allowAnim = ui_motion::AnimationsEnabled();
+    const bool wasVisible = IsWindowVisible(g_card) != FALSE && g_cardAlphaTween.value > 0.01;
+    g_cardSlide = slideVec;
+    if (!wasVisible) {
+        g_cardStartPos = g_cardTargetPos = g_cardPos = { x, top };
+        g_cardMoveTween.Snap(1.0);
+        g_cardAlphaTween.Snap(0.0);
+        bool needTimer = g_cardAlphaTween.SetTarget(1.0, kCardFadeInMs, now, false, allowAnim);
+        PresentCardFrame();
         SetWindowPos(g_card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(g_card, kCardFadeTimer, 16, nullptr);
-    } else if (g_cardTargetAlpha == 0) {
-        g_cardStartAlpha = g_cardAlpha;
-        g_cardTargetAlpha = 255;
-        g_cardAnimStart = GetTickCount64();
-        g_cardAnimDur = kCardFadeInMs;
-        PresentCardAlpha(g_cardAlpha);
-        SetTimer(g_card, kCardFadeTimer, 16, nullptr);
+        if (needTimer) SetTimer(g_card, kCardFadeTimer, 16, nullptr);
     } else {
-        PresentCardAlpha(g_cardAlpha);
+        bool needTimer = g_cardAlphaTween.SetTarget(1.0, kCardFadeInMs, now, false, allowAnim);
+        if (item != g_cardItem && (x != g_cardTargetPos.x || top != g_cardTargetPos.y)) {
+            g_cardStartPos = g_cardPos;
+            g_cardTargetPos = { x, top };
+            g_cardMoveTween.Snap(0.0);
+            needTimer |= g_cardMoveTween.SetTarget(1.0, kCardGlideMs, now, false, allowAnim);
+        } else {
+            g_cardStartPos = g_cardTargetPos = { x, top };
+            g_cardMoveTween.Snap(1.0);
+        }
+        PresentCardFrame();
         SetWindowPos(g_card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (needTimer) SetTimer(g_card, kCardFadeTimer, 16, nullptr);
     }
     g_cardItem = item;
     g_cardStrip = strip;
 }
 
-HoverAnim* HoverFor(HWND h) {
+ui_motion::Tween* HoverFor(HWND h) {
     if (h == g_wnd) return &g_hoverAnim;
     for (auto& m : g_mirrors)
         if (m.wnd == h) return &m.hoverAnim;
@@ -2429,17 +2447,18 @@ void PaintStripWindow(HWND h) {
 
 // Hover highlight for the strip under the mouse: the primary one or a mirror.
 void SetHover(HWND h, bool on) {
-    HoverAnim* ha = HoverFor(h);
-    if (!ha || ha->target == on) return;
-    ha->target = on;
-    if (on) PostMessageW(g_notify, g_hoverMsg, 0, 0);  // refresh levels when the pointer arrives
-    if (g_myFinder) {
-        ha->value = on ? 1.0 : 0.0;
+    ui_motion::Tween* ha = HoverFor(h);
+    if (!ha) return;
+    double next = on ? 1.0 : 0.0;
+    if (std::abs(ha->target - next) < 1e-6 && !ha->active && std::abs(ha->value - next) < 1e-6) return;
+    if (on && ha->target < 0.5) PostMessageW(g_notify, g_hoverMsg, 0, 0);  // refresh levels when the pointer arrives
+    if (g_myFinder || !ui_motion::AnimationsEnabled()) {
+        ha->Snap(next);
+        PaintStripWindow(h);
         return;
     }
-    ha->start = ha->value;
-    ha->startTick = GetTickCount64();
-    SetTimer(h, kHoverTimer, 16, nullptr);
+    DWORD dur = on ? ui_motion::kHoverInMs : ui_motion::kHoverOutMs;
+    if (ha->SetTarget(next, dur, GetTickCount64(), !on, true)) SetTimer(h, kHoverTimer, 16, nullptr);
 }
 
 // The taskbar a strip sits on (the main one or a mirror's); null for anything else.
@@ -2577,6 +2596,8 @@ void Drop(bool commit) {
     widget::Reposition();
 }
 
+bool IsTaskbarShown(HWND tb);
+
 LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_LBUTTONDOWN:
@@ -2624,20 +2645,15 @@ LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(h, kCardTimer);
                 if (g_hoverItem != -1) ShowCard(h, g_hoverItem);
             } else if (wp == kChargeTimer) {
-                PaintAll();
-                widget::Reposition();
+                if (g_myFinder || IsTaskbarShown(g_taskbar)) {
+                    PaintAll();
+                    widget::Reposition();
+                }
             } else if (wp == kFinderTimer) {
                 widget::Reposition();
             } else if (wp == kHoverTimer) {
-                if (HoverAnim* ha = HoverFor(h)) {
-                    double t = (double)(GetTickCount64() - ha->startTick) / kHoverFadeMs;
-                    if (t >= 1.0) {
-                        ha->value = ha->target ? 1.0 : 0.0;
-                        KillTimer(h, kHoverTimer);
-                    } else {
-                        double e = EaseOutCubic(t);
-                        ha->value = ha->start + ((ha->target ? 1.0 : 0.0) - ha->start) * e;
-                    }
+                if (ui_motion::Tween* ha = HoverFor(h)) {
+                    if (!ha->Step(GetTickCount64())) KillTimer(h, kHoverTimer);
                     PaintStripWindow(h);
                 } else {
                     KillTimer(h, kHoverTimer);
@@ -2858,7 +2874,7 @@ void Destroy() {
     g_compositionReady = false;
     if (g_wnd) { DestroyWindow(g_wnd); g_wnd = nullptr; }
     g_taskbar = nullptr;
-    g_hoverAnim = HoverAnim{};
+    g_hoverAnim = ui_motion::Tween{};
     g_painted = false;
     g_size = {};
     g_paintedBarClient = {};
@@ -2887,12 +2903,12 @@ bool Alive() {
     return now - hiddenSince < 2000;
 }
 
-// The 100 ms repaint runs only while the animation is on and something is charging.
+// The charging animation timer runs at 20 fps only while enabled, animated, and something is charging.
 void UpdateChargeTimer() {
     if (!g_wnd) return;
     bool any = false;
     for (const auto& it : g_items) any |= it.charging && !it.full;
-    if (g_animateCharging && any) SetTimer(g_wnd, kChargeTimer, 100, nullptr);
+    if (g_animateCharging && any && ui_motion::AnimationsEnabled()) SetTimer(g_wnd, kChargeTimer, 50, nullptr);
     else KillTimer(g_wnd, kChargeTimer);
 }
 

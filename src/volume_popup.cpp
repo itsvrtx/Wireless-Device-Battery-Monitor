@@ -1,7 +1,11 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "volume_popup.h"
 
 #include "app_volume.h"
 #include "i18n.h"
+#include "ui_motion.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -19,9 +23,10 @@ using app_volume::ToScalar;
 
 constexpr UINT WM_APPVOL = WM_APP + 21;  // from app_volume: the snapshot changed
 constexpr UINT_PTR kWatchTimer = 1;      // backup for click-outside when Windows kept us out of the foreground
-constexpr UINT_PTR kFadeTimer = 2;       // self-stopping opacity fade
-constexpr DWORD kFadeInMs = 150;
-constexpr DWORD kFadeOutMs = 110;
+constexpr UINT_PTR kFadeTimer = 2;       // self-stopping opacity + glide fade
+constexpr UINT_PTR kMotionTimer = 3;     // self-stopping row hover & slider glide
+constexpr DWORD kFadeInMs = ui_motion::kOpenMs;
+constexpr DWORD kFadeOutMs = ui_motion::kCloseMs;
 const wchar_t* kClass = L"WirelessBatteryVolumeMixer";
 
 HINSTANCE g_inst;
@@ -32,9 +37,8 @@ bool g_closing = false;
 HBITMAP g_cacheBmp = nullptr;
 SIZE g_cacheSize{};
 POINT g_cachePos{};
-BYTE g_alpha = 0, g_startAlpha = 0, g_targetAlpha = 0;
-ULONGLONG g_animStart = 0;
-DWORD g_animDur = 0;
+POINT g_slideVec{};
+ui_motion::Tween g_alphaTween;
 bool g_single;           // one app (from the Now Playing strip) instead of the mixer
 std::wstring g_singleKey;
 RECT g_anchor{};
@@ -72,6 +76,92 @@ bool g_dragMaster = false;
 int g_focus = -1;          // row with the keyboard focus (drawn only after a key was used)
 bool g_keyboard = false;
 int g_wheelRemainder = 0;
+
+struct RowMotion {
+    double hover = 0.0;
+    double sliderHover = 0.0;
+    double muteHover = 0.0;
+    double drag = 0.0;
+    double pct = -1.0;
+};
+std::map<std::wstring, RowMotion> g_motion;
+double g_remHover = 0.0;
+double g_linkHover = 0.0;
+ULONGLONG g_lastMotionTick = 0;
+
+std::wstring MotionKey(const Row& r) { return r.master ? L"__master__" : r.key; }
+
+// Advances hover/slider states toward their targets. Returns true if more frames are needed.
+bool StepMotion(ULONGLONG now) {
+    if (!ui_motion::AnimationsEnabled()) {
+        for (size_t i = 0; i < g_rows.size(); i++) {
+            RowMotion& rm = g_motion[MotionKey(g_rows[i])];
+            rm.hover = (g_hotRow == (int)i) ? 1.0 : 0.0;
+            rm.sliderHover = (g_hotRow == (int)i && g_hotPart == kSlider) ? 1.0 : 0.0;
+            rm.muteHover = (g_hotRow == (int)i && g_hotPart == kMute) ? 1.0 : 0.0;
+            rm.drag = (g_dragRow == (int)i) ? 1.0 : 0.0;
+            rm.pct = (double)g_rows[i].pct;
+        }
+        g_remHover = (g_hotPart == kRemember) ? 1.0 : 0.0;
+        g_linkHover = (g_hotPart == kLink) ? 1.0 : 0.0;
+        g_lastMotionTick = now;
+        return false;
+    }
+    double dt = g_lastMotionTick ? std::clamp((now - g_lastMotionTick) / 1000.0, 0.004, 0.05) : 0.016;
+    g_lastMotionTick = now;
+    bool moving = false;
+    for (size_t i = 0; i < g_rows.size(); i++) {
+        RowMotion& rm = g_motion[MotionKey(g_rows[i])];
+        bool isHot = (g_hotRow == (int)i);
+        bool isDrag = (g_dragRow == (int)i);
+        moving |= ui_motion::StepApproach(rm.hover, isHot ? 1.0 : 0.0, dt, isHot ? 22.0 : 15.0, 0.005);
+        moving |= ui_motion::StepApproach(rm.sliderHover, (isHot && g_hotPart == kSlider) ? 1.0 : 0.0, dt, 22.0, 0.005);
+        moving |= ui_motion::StepApproach(rm.muteHover, (isHot && g_hotPart == kMute) ? 1.0 : 0.0, dt, 22.0, 0.005);
+        moving |= ui_motion::StepApproach(rm.drag, isDrag ? 1.0 : 0.0, dt, 26.0, 0.005);
+        if (rm.pct < 0.0 || isDrag) {
+            rm.pct = (double)g_rows[i].pct;
+        } else {
+            moving |= ui_motion::StepApproach(rm.pct, (double)g_rows[i].pct, dt, 20.0, 0.08);
+        }
+    }
+    moving |= ui_motion::StepApproach(g_remHover, (g_hotPart == kRemember) ? 1.0 : 0.0, dt, 20.0, 0.005);
+    moving |= ui_motion::StepApproach(g_linkHover, (g_hotPart == kLink) ? 1.0 : 0.0, dt, 20.0, 0.005);
+    return moving;
+}
+
+bool NeedsMotion() {
+    for (size_t i = 0; i < g_rows.size(); i++) {
+        auto it = g_motion.find(MotionKey(g_rows[i]));
+        if (it == g_motion.end()) continue;
+        const RowMotion& rm = it->second;
+        bool isHot = (g_hotRow == (int)i);
+        bool isDrag = (g_dragRow == (int)i);
+        if (std::abs(rm.hover - (isHot ? 1.0 : 0.0)) > 0.005) return true;
+        if (std::abs(rm.sliderHover - ((isHot && g_hotPart == kSlider) ? 1.0 : 0.0)) > 0.005) return true;
+        if (std::abs(rm.muteHover - ((isHot && g_hotPart == kMute) ? 1.0 : 0.0)) > 0.005) return true;
+        if (std::abs(rm.drag - (isDrag ? 1.0 : 0.0)) > 0.005) return true;
+        if (!isDrag && rm.pct >= 0.0 && std::abs(rm.pct - (double)g_rows[i].pct) > 0.08) return true;
+    }
+    if (std::abs(g_remHover - ((g_hotPart == kRemember) ? 1.0 : 0.0)) > 0.005) return true;
+    if (std::abs(g_linkHover - ((g_hotPart == kLink) ? 1.0 : 0.0)) > 0.005) return true;
+    return false;
+}
+
+void SyncMotionTimer() {
+    if (!g_wnd || !g_open || g_closing) return;
+    if (!ui_motion::AnimationsEnabled()) {
+        StepMotion(GetTickCount64());
+        KillTimer(g_wnd, kMotionTimer);
+        return;
+    }
+    if (NeedsMotion()) {
+        if (!g_lastMotionTick) g_lastMotionTick = GetTickCount64();
+        SetTimer(g_wnd, kMotionTimer, 16, nullptr);
+    } else {
+        g_lastMotionTick = 0;
+        KillTimer(g_wnd, kMotionTimer);
+    }
+}
 
 // What the user just set, shown until Windows reports it back (so the slider doesn't jump back mid-drag).
 struct Pending {
@@ -366,15 +456,22 @@ void FreeCache() {
     g_cacheSize = {};
 }
 
-bool PresentAlpha(BYTE alpha) {
+bool PresentFrame() {
     if (!g_wnd || !g_cacheBmp || g_cacheSize.cx <= 0 || g_cacheSize.cy <= 0) return false;
+    double a = g_alphaTween.value;
+    double slideScale = g_alphaTween.target > 0.5 ? (1.0 - a) : (0.45 * (1.0 - a));
+    POINT dst{
+        g_cachePos.x + (int)std::lround(g_slideVec.x * slideScale),
+        g_cachePos.y + (int)std::lround(g_slideVec.y * slideScale)
+    };
+    BYTE alpha = (BYTE)std::clamp<int>((int)std::lround(a * 255.0), 0, 255);
     HDC screen = GetDC(nullptr);
     HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
     bool ok = false;
     if (screen && mem) {
         HGDIOBJ ob = SelectObject(mem, g_cacheBmp);
         SIZE sz = g_cacheSize;
-        POINT src{ 0, 0 }, dst = g_cachePos;
+        POINT src{ 0, 0 };
         BLENDFUNCTION bf{ AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
         ok = UpdateLayeredWindow(g_wnd, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA) != FALSE;
         SelectObject(mem, ob);
@@ -384,12 +481,6 @@ bool PresentAlpha(BYTE alpha) {
     return ok;
 }
 
-double EaseOutCubic(double t) {
-    t = std::clamp(t, 0.0, 1.0);
-    double u = 1.0 - t;
-    return 1.0 - u * u * u;
-}
-
 void Render();
 
 void Close() {
@@ -397,6 +488,7 @@ void Close() {
     g_closing = true;
     if (GetCapture() == g_wnd) ReleaseCapture();
     KillTimer(g_wnd, kWatchTimer);
+    KillTimer(g_wnd, kMotionTimer);
     app_volume::Unsubscribe(g_wnd);
     g_closedAt = GetTickCount64();
     g_closedSingle = g_single;
@@ -405,18 +497,23 @@ void Close() {
     g_hotPart = kNoPart;
     g_keyboard = false;
     g_pending.clear();
-    if (!g_cacheBmp || !IsWindowVisible(g_wnd) || g_alpha == 0) {
+    if (!g_cacheBmp || !IsWindowVisible(g_wnd) || g_alphaTween.value <= 0.001) {
         g_open = false;
         g_closing = false;
+        g_alphaTween.Snap(0.0);
         KillTimer(g_wnd, kFadeTimer);
         ShowWindow(g_wnd, SW_HIDE);
         return;
     }
-    g_startAlpha = g_alpha;
-    g_targetAlpha = 0;
-    g_animStart = GetTickCount64();
-    g_animDur = kFadeOutMs;
-    SetTimer(g_wnd, kFadeTimer, 16, nullptr);
+    if (g_alphaTween.SetTarget(0.0, kFadeOutMs, GetTickCount64(), true, ui_motion::AnimationsEnabled())) {
+        SetTimer(g_wnd, kFadeTimer, 16, nullptr);
+    } else {
+        g_open = false;
+        g_closing = false;
+        KillTimer(g_wnd, kFadeTimer);
+        PresentFrame();
+        ShowWindow(g_wnd, SW_HIDE);
+    }
 }
 
 void Render() {
@@ -486,10 +583,17 @@ void Render() {
         r.x1 = right - thumbR;
         r.band = RECT{ textX, cy - Px(12), right, cy + Px(12) };
         const int idx = (int)g_rows.size();
-        const bool hot = g_hotRow == idx, dragging = g_dragRow == idx;
+        RowMotion& rm = g_motion[MotionKey(r)];
+        if (rm.pct < 0.0) rm.pct = (double)r.pct;
+        const bool dragging = g_dragRow == idx;
+        const double shownPct = dragging ? (double)r.pct : std::clamp(rm.pct, 0.0, 100.0);
+        const double rowHover = std::clamp(rm.hover, 0.0, 1.0);
+        const double sliderHover = std::clamp(rm.sliderHover, 0.0, 1.0);
+        const double muteHover = std::clamp(rm.muteHover, 0.0, 1.0);
+        const double dragAmt = std::clamp(rm.drag, 0.0, 1.0);
 
         if (g_keyboard && g_focus == idx) cv.Ring(r.row.left, r.row.top + Px(2), r.row.right - r.row.left, rowH - Px(4), Px(8), Px(2), fg, 0.9);
-        else if (hot) cv.Round(r.row.left, r.row.top + Px(2), r.row.right - r.row.left, rowH - Px(4), Px(8), plate, light ? 0.035 : 0.05);
+        else if (rowHover > 0.005) cv.Round(r.row.left, r.row.top + Px(2), r.row.right - r.row.left, rowH - Px(4), Px(8), plate, (light ? 0.035 : 0.055) * rowHover);
         // icon
         if (r.master) {
             Text(cv, std::wstring(1, (wchar_t)0xE7F5), bigIcons, fg, RECT{ iconX - Px(4), iconY - Px(4), iconX + iconSz + Px(4), iconY + iconSz + Px(4) },
@@ -517,16 +621,16 @@ void Render() {
         Text(cv, pctText, body, sub, RECT{ right - pctW, y + Px(8), right, y + Px(26) }, DT_RIGHT | DT_VCENTER);
         // slider: the filled part in the accent colour, the rest as a thin track; the thumb is a dot in a ring
         const int th = Px(4);
-        const int tx = r.x0 + (int)std::lround((r.x1 - r.x0) * r.pct / 100.0);
+        const int tx = r.x0 + (int)std::lround((r.x1 - r.x0) * shownPct / 100.0);
         const Rgb on = r.muted ? sub : fill;
         cv.Round(r.x0 - th / 2, cy - th / 2, r.x1 - r.x0 + th, th, th / 2, plate, light ? 0.45 : 0.55);
         if (tx > r.x0) cv.Round(r.x0 - th / 2, cy - th / 2, tx - r.x0 + th, th, th / 2, on, 1);
         cv.Disc(tx + 0.5, cy + 0.0, thumbR, plate, light ? 0.10 : 0.12);
         cv.Disc(tx + 0.5, cy + 0.0, thumbR - 1, thumb, 1);
-        double dot = dragging ? Px(5) : (hot && g_hotPart == kSlider) ? Px(7) : Px(6);
+        double dot = ui_motion::Lerp(ui_motion::Lerp((double)Px(6), Px(72) / 10.0, sliderHover), (double)Px(5), dragAmt);
         cv.Disc(tx + 0.5, cy + 0.0, dot, on, 1);
         // mute button
-        if (hot && g_hotPart == kMute) cv.Round(r.mute.left, r.mute.top, muteSz, muteSz, Px(4), plate, light ? 0.06 : 0.08);
+        if (muteHover > 0.005) cv.Round(r.mute.left, r.mute.top, muteSz, muteSz, Px(6), plate, (light ? 0.06 : 0.085) * muteHover);
         Text(cv, std::wstring(1, LevelGlyph(r.pct, r.muted)), icons, r.muted ? sub : fg, r.mute, DT_CENTER | DT_VCENTER);
         g_rows.push_back(r);
     };
@@ -575,8 +679,8 @@ void Render() {
         std::wstring rem = T(L"Remember app volumes");
         const int remW = TextWidth(body, rem);
         g_rememberBox = RECT{ bx - Px(4), y + Px(6), bx + box + Px(8) + remW + Px(4), y + footerH - Px(6) };
-        if (g_hotPart == kRemember) cv.Round(g_rememberBox.left, g_rememberBox.top, g_rememberBox.right - g_rememberBox.left,
-                                             g_rememberBox.bottom - g_rememberBox.top, Px(4), plate, light ? 0.05 : 0.07);
+        if (g_remHover > 0.005) cv.Round(g_rememberBox.left, g_rememberBox.top, g_rememberBox.right - g_rememberBox.left,
+                                         g_rememberBox.bottom - g_rememberBox.top, Px(6), plate, (light ? 0.05 : 0.075) * g_remHover);
         if (on) {
             cv.Round(bx, by, box, box, Px(4), fill, 1);
             Text(cv, std::wstring(1, (wchar_t)0xE73E), tiny, onFill, RECT{ bx, by, bx + box, by + box }, DT_CENTER | DT_VCENTER);  // CheckMark
@@ -588,7 +692,7 @@ void Render() {
         std::wstring mixer = T(L"Volume mixer");
         const int mixW = TextWidth(body, mixer) + Px(6) + Px(12);
         g_link = RECT{ W - Px(12) - mixW - Px(8), y + Px(6), W - Px(12), y + footerH - Px(6) };
-        if (g_hotPart == kLink) cv.Round(g_link.left, g_link.top, g_link.right - g_link.left, g_link.bottom - g_link.top, Px(4), plate, light ? 0.05 : 0.07);
+        if (g_linkHover > 0.005) cv.Round(g_link.left, g_link.top, g_link.right - g_link.left, g_link.bottom - g_link.top, Px(6), plate, (light ? 0.05 : 0.075) * g_linkHover);
         const Rgb linkC = accented ? fg : fill;
         Text(cv, mixer, body, linkC, RECT{ g_link.left + Px(4), y, g_link.right - Px(4) - Px(18), y + footerH }, DT_RIGHT | DT_VCENTER);
         Text(cv, std::wstring(1, (wchar_t)0xE8A7), tiny, linkC, RECT{ g_link.right - Px(4) - Px(14), y, g_link.right - Px(4), y + footerH },
@@ -598,18 +702,26 @@ void Render() {
 
     // Position: at the clock's corner of the work area (beside / above / below the taskbar), or by the anchor.
     const RECT& work = mi.rcWork;
+    const int slideDist = Px(6);
+    g_slideVec = { 0, slideDist };
     int x, top;
     if (g_single && (g_anchor.right <= work.left || g_anchor.left >= work.right)) {
         // a button on a left / right taskbar: beside the taskbar, level with the button
-        x = g_anchor.right <= work.left ? work.left + Px(8) : work.right - Px(8) - W;
+        bool onLeft = g_anchor.right <= work.left;
+        x = onLeft ? work.left + Px(8) : work.right - Px(8) - W;
         top = (g_anchor.top + g_anchor.bottom) / 2 - H / 2;
+        g_slideVec = { onLeft ? -slideDist : slideDist, 0 };
     } else if (g_single) {
         x = (g_anchor.left + g_anchor.right) / 2 - W / 2;
         bool below = (g_anchor.top + g_anchor.bottom) / 2 < (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
         top = below ? g_anchor.bottom + Px(8) : g_anchor.top - Px(8) - H;
+        g_slideVec = { 0, below ? -slideDist : slideDist };
     } else {
         x = edge == ABE_LEFT ? work.left + gap : work.right - gap - W;
         top = edge == ABE_TOP ? work.top + gap : work.bottom - gap - H;
+        if (edge == ABE_LEFT) g_slideVec = { -slideDist, 0 };
+        else if (edge == ABE_RIGHT) g_slideVec = { slideDist, 0 };
+        else g_slideVec = { 0, edge == ABE_TOP ? -slideDist : slideDist };
     }
     x = std::max((int)mi.rcMonitor.left + Px(4), std::min(x, (int)mi.rcMonitor.right - Px(4) - W));
     top = std::max((int)mi.rcMonitor.top + Px(4), std::min(top, (int)mi.rcMonitor.bottom - Px(4) - H));
@@ -631,7 +743,8 @@ void Render() {
     }
     if (mem) DeleteDC(mem);
     if (screen) ReleaseDC(nullptr, screen);
-    PresentAlpha(g_alpha);
+    PresentFrame();
+    SyncMotionTimer();
 }
 
 // ---- input --------------------------------------------------------------------------------------
@@ -702,21 +815,16 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 bool down = (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000;
                 if (down && !PtInRect(&wr, p) && GetCapture() != h) Close();
             } else if (wp == kFadeTimer) {
-                double t = g_animDur ? (double)(GetTickCount64() - g_animStart) / g_animDur : 1.0;
-                if (t >= 1.0) {
-                    g_alpha = g_targetAlpha;
-                    KillTimer(h, kFadeTimer);
-                } else {
-                    double e = EaseOutCubic(t);
-                    g_alpha = (BYTE)std::clamp<int>(
-                        (int)std::lround(g_startAlpha + ((int)g_targetAlpha - (int)g_startAlpha) * e), 0, 255);
-                }
-                PresentAlpha(g_alpha);
-                if (g_alpha == 0 && g_targetAlpha == 0 && g_closing) {
+                if (!g_alphaTween.Step(GetTickCount64())) KillTimer(h, kFadeTimer);
+                PresentFrame();
+                if (!g_alphaTween.active && g_alphaTween.target == 0.0 && g_closing) {
                     g_open = false;
                     g_closing = false;
                     ShowWindow(h, SW_HIDE);
                 }
+            } else if (wp == kMotionTimer) {
+                if (!StepMotion(GetTickCount64())) KillTimer(h, kMotionTimer);
+                Render();
             }
             return 0;
         case WM_MOUSEMOVE: {
@@ -841,9 +949,12 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             KillTimer(h, kWatchTimer);
             KillTimer(h, kFadeTimer);
+            KillTimer(h, kMotionTimer);
             FreeCache();
+            g_motion.clear();
             g_open = false;
             g_closing = false;
+            g_alphaTween.Snap(0.0);
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -866,6 +977,7 @@ bool EnsureWindow(HINSTANCE inst) {
 void Open(HINSTANCE inst, bool single, const std::wstring& key, const RECT& anchor) {
     if (!EnsureWindow(inst)) return;
     KillTimer(g_wnd, kFadeTimer);
+    KillTimer(g_wnd, kMotionTimer);
     g_open = true;
     g_closing = false;
     g_single = single;
@@ -877,20 +989,21 @@ void Open(HINSTANCE inst, bool single, const std::wstring& key, const RECT& anch
     g_hotPart = kNoPart;
     g_keyboard = false;
     g_pending.clear();
-    g_alpha = 0;
-    g_startAlpha = 0;
-    g_targetAlpha = 255;
-    g_animStart = GetTickCount64();
-    g_animDur = kFadeInMs;
+    g_motion.clear();
+    g_remHover = g_linkHover = 0.0;
+    g_lastMotionTick = GetTickCount64();
+    const bool allowAnim = ui_motion::AnimationsEnabled();
+    g_alphaTween.Snap(0.0);
+    bool needFade = g_alphaTween.SetTarget(1.0, kFadeInMs, g_lastMotionTick, false, allowAnim);
     app_volume::Subscribe(g_wnd, WM_APPVOL);
-    // Paint at alpha 0 before showing so the first frame never flashes stale pixels.
+    // Paint before showing so the first frame never flashes stale pixels.
     Render();
     if (!g_open || g_closing) return;
     ShowWindow(g_wnd, SW_SHOW);
     SetForegroundWindow(g_wnd);
     SetFocus(g_wnd);
     SetTimer(g_wnd, kWatchTimer, 100, nullptr);
-    SetTimer(g_wnd, kFadeTimer, 16, nullptr);
+    if (needFade) SetTimer(g_wnd, kFadeTimer, 16, nullptr);
 }
 
 }  // namespace

@@ -1,3 +1,6 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "shortcuts_dialog.h"
 
 #include <commctrl.h>
@@ -7,6 +10,7 @@
 
 #include "audio_mute.h"
 #include "i18n.h"
+#include "ui_motion.h"
 
 namespace shortcuts_dialog {
 namespace {
@@ -31,6 +35,7 @@ struct State {
     HWND bindings = nullptr, action = nullptr, device = nullptr, cycle = nullptr, cycleHint = nullptr, keys = nullptr, status = nullptr;
     HWND search = nullptr, catalog = nullptr, count = nullptr;
     HFONT font = nullptr, bold = nullptr;
+    ui_motion::DialogFadeIn fade;
     Level level = Level::Neutral;
     bool filling = false;
     bool accepted = false;
@@ -329,16 +334,7 @@ void ApplyTheme(HWND h) {
     DWORD v = 1, sz = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz);
-    BOOL dark = v == 0;
-    if (HMODULE lib = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
-        using AttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        if (auto fn = reinterpret_cast<AttrFn>(GetProcAddress(lib, "DwmSetWindowAttribute"))) {
-            if (FAILED(fn(h, 20, &dark, sizeof(dark)))) fn(h, 19, &dark, sizeof(dark));
-            int corner = 2;
-            fn(h, 33, &corner, sizeof(corner));
-        }
-        FreeLibrary(lib);
-    }
+    ui_motion::ApplyDialogChrome(h, v == 0);
 }
 
 void Create(HWND h, State& s) {
@@ -419,7 +415,11 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE:
             ApplyTheme(h);
             Create(h, *s);
+            s->fade.Begin(h);
             return 0;
+        case WM_TIMER:
+            if (s->fade.HandleTimer(h, wp)) return 0;
+            break;
         case WM_SETTINGCHANGE:
             if (lp && !lstrcmpW((LPCWSTR)lp, L"ImmersiveColorSet")) ApplyTheme(h);
             break;
@@ -509,6 +509,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(h);
             return 0;
         case WM_DESTROY:
+            s->fade.Stop(h);
             if (s->font) DeleteObject(s->font);
             if (s->bold) DeleteObject(s->bold);
             s->font = s->bold = nullptr;

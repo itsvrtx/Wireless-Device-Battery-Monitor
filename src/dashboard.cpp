@@ -1,15 +1,20 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "dashboard.h"
 #include "battery_intelligence.h"
 #include "brands.h"
 #include "alert_rules.h"
 #include "device_aliases.h"
 #include "i18n.h"
+#include "ui_motion.h"
 
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <map>
 #include <vector>
 #include <string>
 
@@ -19,6 +24,9 @@ namespace {
 const wchar_t kDashboardClass[] = L"BatteryHubDashboardWindow";
 HWND g_dashWnd = nullptr;
 
+constexpr UINT_PTR kAnimTimer = 1;
+constexpr DWORD kViewEnterTotalMs = ui_motion::kStaggerMaxDelayMs + ui_motion::kStaggerItemDurMs;
+
 int g_selectedTab = 0; // 0: Overview, 1: Details, 2: Comparison, 3: Charging History
 int g_selectedDeviceIndex = 0;
 DeviceKind g_filterKind = DeviceKind::Other;
@@ -27,6 +35,15 @@ int g_hoverCard = -1;
 int g_hoverRow = -1;
 int g_tableRowCount = 0;
 bool g_trackingMouse = false;
+
+ui_motion::Tween g_tabSlide;
+double g_tabHover[4] = {};
+std::vector<double> g_cardHover;
+std::vector<double> g_rowHover;
+std::map<std::wstring, double> g_displayPct;
+ULONGLONG g_viewEnterTick = 0;
+ULONGLONG g_lastStepTick = 0;
+UINT g_timerInterval = 0;
 
 std::vector<DeviceStatus> g_devices;
 battery_history::Store g_store;
@@ -184,15 +201,108 @@ void DrawSparkline(HDC dc, const RECT& rect, const std::vector<battery_history::
     DeleteObject(pen);
 }
 
-// Draw a battery progress bar
-void DrawProgressBar(HDC dc, const RECT& r, int percent, COLORREF barColor, COLORREF trackColor) {
+// Draw a battery progress bar (accepts fractional percent for smooth glides).
+void DrawProgressBar(HDC dc, const RECT& r, double percent, COLORREF barColor, COLORREF trackColor) {
     int rad = std::max(2, static_cast<int>(r.bottom - r.top));
     RoundedRect(dc, r, trackColor, trackColor, rad);
-    if (percent > 0) {
+    if (percent > 0.2) {
         int totalW = static_cast<int>(r.right - r.left);
-        int fillW = std::clamp(totalW * percent / 100, rad, totalW);
+        int fillW = std::clamp(static_cast<int>(std::lround(totalW * percent / 100.0)), rad, totalW);
         RECT fillRect{ r.left, r.top, r.left + fillW, r.bottom };
         RoundedRect(dc, fillRect, barColor, barColor, rad);
+    }
+}
+
+bool AnyChargingVisible() {
+    if (g_selectedTab == 0) {
+        for (const auto& d : g_devices)
+            if (d.connected && d.charging && !d.full) return true;
+    } else if (g_selectedTab == 1 && !g_devices.empty() && g_selectedDeviceIndex >= 0 &&
+               g_selectedDeviceIndex < static_cast<int>(g_devices.size())) {
+        const auto& d = g_devices[g_selectedDeviceIndex];
+        return d.connected && d.charging && !d.full;
+    }
+    return false;
+}
+
+bool StepDashboardMotion(ULONGLONG now, bool applyInstantOnly) {
+    const bool allowAnim = ui_motion::AnimationsEnabled();
+    if (g_cardHover.size() != g_devices.size()) g_cardHover.assign(g_devices.size(), 0.0);
+    if (g_rowHover.size() < 32) g_rowHover.resize(32, 0.0);
+
+    if (!allowAnim || applyInstantOnly) {
+        if (!allowAnim) {
+            g_tabSlide.Snap(static_cast<double>(g_selectedTab));
+            g_viewEnterTick = 0;
+            for (int i = 0; i < 4; ++i) g_tabHover[i] = (g_hoverTab == i) ? 1.0 : 0.0;
+            for (size_t i = 0; i < g_cardHover.size(); ++i) g_cardHover[i] = (g_hoverCard == static_cast<int>(i)) ? 1.0 : 0.0;
+            for (size_t i = 0; i < g_rowHover.size(); ++i) g_rowHover[i] = (g_hoverRow == static_cast<int>(i)) ? 1.0 : 0.0;
+            for (const auto& d : g_devices) g_displayPct[d.key] = static_cast<double>(std::max(0, d.percent));
+        }
+        return false;
+    }
+
+    double dt = g_lastStepTick ? std::clamp((now - g_lastStepTick) / 1000.0, 0.004, 0.05) : 0.016;
+    g_lastStepTick = now;
+
+    bool fast = g_tabSlide.Step(now);
+    if (g_viewEnterTick && now - g_viewEnterTick < kViewEnterTotalMs) fast = true;
+    else g_viewEnterTick = 0;
+
+    for (int i = 0; i < 4; ++i)
+        fast |= ui_motion::StepApproach(g_tabHover[i], (g_hoverTab == i) ? 1.0 : 0.0, dt, g_hoverTab == i ? 22.0 : 15.0, 0.005);
+    for (size_t i = 0; i < g_cardHover.size(); ++i)
+        fast |= ui_motion::StepApproach(g_cardHover[i], (g_hoverCard == static_cast<int>(i)) ? 1.0 : 0.0, dt,
+                                        g_hoverCard == static_cast<int>(i) ? 22.0 : 14.0, 0.005);
+    for (size_t i = 0; i < g_rowHover.size(); ++i)
+        fast |= ui_motion::StepApproach(g_rowHover[i], (g_hoverRow == static_cast<int>(i)) ? 1.0 : 0.0, dt,
+                                        g_hoverRow == static_cast<int>(i) ? 24.0 : 15.0, 0.005);
+    for (const auto& d : g_devices) {
+        double target = static_cast<double>(std::max(0, d.percent));
+        auto it = g_displayPct.find(d.key);
+        if (it == g_displayPct.end()) g_displayPct[d.key] = target;
+        else fast |= ui_motion::StepApproach(it->second, target, dt, 14.0, 0.15);
+    }
+    return fast;
+}
+
+void SyncAnimTimer(HWND w) {
+    if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w) || !ui_motion::AnimationsEnabled()) {
+        if (g_timerInterval) { KillTimer(w, kAnimTimer); g_timerInterval = 0; }
+        g_lastStepTick = 0;
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    bool fast = g_tabSlide.active || (g_viewEnterTick && now - g_viewEnterTick < kViewEnterTotalMs);
+    for (int i = 0; i < 4 && !fast; ++i)
+        if (std::abs(g_tabHover[i] - (g_hoverTab == i ? 1.0 : 0.0)) > 0.005) fast = true;
+    for (size_t i = 0; i < g_cardHover.size() && !fast; ++i)
+        if (std::abs(g_cardHover[i] - (g_hoverCard == static_cast<int>(i) ? 1.0 : 0.0)) > 0.005) fast = true;
+    for (size_t i = 0; i < g_rowHover.size() && !fast; ++i)
+        if (std::abs(g_rowHover[i] - (g_hoverRow == static_cast<int>(i) ? 1.0 : 0.0)) > 0.005) fast = true;
+    for (const auto& d : g_devices) {
+        if (fast) break;
+        auto it = g_displayPct.find(d.key);
+        if (it != g_displayPct.end() && std::abs(it->second - std::max(0, d.percent)) > 0.15) fast = true;
+    }
+
+    UINT want = fast ? 16 : (AnyChargingVisible() ? 66 : 0);
+    if (want == 0) {
+        if (g_timerInterval) { KillTimer(w, kAnimTimer); g_timerInterval = 0; }
+        g_lastStepTick = 0;
+    } else if (want != g_timerInterval) {
+        if (want == 16 && !g_lastStepTick) g_lastStepTick = now;
+        SetTimer(w, kAnimTimer, want, nullptr);
+        g_timerInterval = want;
+    }
+}
+
+void TriggerViewEntrance(HWND w) {
+    if (ui_motion::AnimationsEnabled()) {
+        g_viewEnterTick = GetTickCount64();
+        SyncAnimTimer(w);
+    } else {
+        g_viewEnterTick = 0;
     }
 }
 
@@ -279,16 +389,24 @@ void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
 
     const OverviewGrid g = CalcOverviewGrid(w, area);
     const int cardPad = Ui(w, 16);
+    const ULONGLONG tick = GetTickCount64();
+    const bool animOn = ui_motion::AnimationsEnabled();
+    const double enterElapsed = g_viewEnterTick && animOn ? static_cast<double>(tick - g_viewEnterTick) : 1000.0;
+    const double pulse = animOn ? ui_motion::EaseBreath((tick % 2400) / 2400.0) : 0.0;
 
     for (size_t i = 0; i < g_devices.size(); ++i) {
         const auto& d = g_devices[i];
         RECT cardRect = OverviewCardRect(area, g, i);
         if (cardRect.bottom > area.bottom + Ui(w, 80)) break;
 
+        double enter = g_viewEnterTick && animOn ? ui_motion::StaggerProgress(enterElapsed, static_cast<int>(i)) : 1.0;
+        OffsetRect(&cardRect, 0, static_cast<int>(std::lround(Ui(w, 8) * (1.0 - enter))));
+        auto fade = [&](COLORREF c) { return enter >= 0.999 ? c : ui_motion::BlendColor(P().bg, c, enter); };
+
         bool isSelected = (static_cast<int>(i) == g_selectedDeviceIndex);
-        bool isHovered = (static_cast<int>(i) == g_hoverCard);
-        COLORREF cardBg = isHovered ? P().hover : P().panel;
-        COLORREF borderCol = isSelected ? P().blue : P().border;
+        double cardHover = (i < g_cardHover.size()) ? g_cardHover[i] : (static_cast<int>(i) == g_hoverCard ? 1.0 : 0.0);
+        COLORREF cardBg = fade(ui_motion::BlendColor(P().panel, P().hover, cardHover));
+        COLORREF borderCol = fade(isSelected ? P().blue : ui_motion::BlendColor(P().border, P().text, 0.14 * cardHover));
         RoundedRect(dc, cardRect, cardBg, borderCol, Ui(w, 12));
 
         // Optional brand indicator only when the device has a brand accent
@@ -298,7 +416,7 @@ void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
         int contentLeft = cardRect.left + cardPad;
         if (acc != Accent::None) {
             RECT brandBar{ cardRect.left + Ui(w, 8), cardRect.top + cardPad, cardRect.left + Ui(w, 11), cardRect.bottom - cardPad };
-            RoundedRect(dc, brandBar, brandCol, brandCol, Ui(w, 3));
+            RoundedRect(dc, brandBar, fade(brandCol), fade(brandCol), Ui(w, 3));
         }
 
         // Status label + dot
@@ -312,7 +430,7 @@ void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
             statusColor = P().green;
         } else if (d.charging) {
             statusStr = L"Charging";
-            statusColor = P().blue;
+            statusColor = ui_motion::BlendColor(P().blue, P().text, 0.25 * pulse);
         } else if (d.asleep) {
             statusStr = L"Sleeping";
             statusColor = P().orange;
@@ -332,36 +450,38 @@ void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
         SelectObject(dc, g_fontIcon);
         Text(dc, std::wstring(1, KindGlyph(d.kind)),
              RECT{ contentLeft, cardRect.top + cardPad, contentLeft + iconBox, cardRect.top + cardPad + Ui(w, 24) },
-             acc != Accent::None ? brandCol : P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+             fade(acc != Accent::None ? brandCol : P().muted), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
         SelectObject(dc, g_fontMedium);
         RECT nameRect{ contentLeft + iconBox + Ui(w, 8), cardRect.top + cardPad, cardRect.right - Ui(w, 128), cardRect.top + cardPad + Ui(w, 24) };
-        Text(dc, d.name, nameRect, P().text);
+        Text(dc, d.name, nameRect, fade(P().text));
 
         SelectObject(dc, g_fontSmall);
         RECT badgeRect{ cardRect.right - Ui(w, 124), cardRect.top + cardPad, cardRect.right - cardPad - Ui(w, 12), cardRect.top + cardPad + Ui(w, 24) };
-        Text(dc, statusStr, badgeRect, statusColor, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-        StatusDot(dc, cardRect.right - cardPad - Ui(w, 4), cardRect.top + cardPad + Ui(w, 12), Ui(w, 3), statusColor);
+        Text(dc, statusStr, badgeRect, fade(statusColor), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        StatusDot(dc, cardRect.right - cardPad - Ui(w, 4), cardRect.top + cardPad + Ui(w, 12), Ui(w, 3), fade(statusColor));
 
         // Subtitle: connection method
         RECT viaRect{ contentLeft + iconBox + Ui(w, 8), cardRect.top + cardPad + Ui(w, 22), cardRect.right - cardPad, cardRect.top + cardPad + Ui(w, 40) };
-        Text(dc, d.via, viaRect, P().subtle);
+        Text(dc, d.via, viaRect, fade(P().subtle));
 
         // Battery level + bar + quiet 7d sparkline
         int pct = d.percent;
-        COLORREF pctColor = (!d.charging && pct >= 0 && pct <= 20) ? P().red : (d.charging ? P().blue : P().text);
+        double barPct = pct >= 0 ? (g_displayPct.count(d.key) ? g_displayPct[d.key] : static_cast<double>(pct)) : 0.0;
+        COLORREF pctColor = fade((!d.charging && pct >= 0 && pct <= 20) ? P().red : (d.charging ? P().blue : P().text));
         SelectObject(dc, g_fontValue);
         std::wstring pctStr = pct >= 0 ? (std::to_wstring(pct) + L"%") : L"—";
         RECT pctRect{ contentLeft, cardRect.top + Ui(w, 60), contentLeft + Ui(w, 84), cardRect.top + Ui(w, 96) };
         Text(dc, pctStr, pctRect, pctColor);
 
         RECT barRect{ contentLeft + Ui(w, 88), cardRect.top + Ui(w, 76), cardRect.right - Ui(w, 108), cardRect.top + Ui(w, 80) };
-        COLORREF barFill = d.charging ? P().blue : (pct <= 20 ? P().red : (pct <= 35 ? P().orange : P().green));
-        DrawProgressBar(dc, barRect, std::max(0, pct), barFill, P().grid);
+        COLORREF baseFill = d.charging ? ui_motion::BlendColor(P().blue, P().text, d.full ? 0.0 : 0.14 * pulse)
+                          : (pct <= 20 ? P().red : (pct <= 35 ? P().orange : P().green));
+        DrawProgressBar(dc, barRect, barPct, fade(baseFill), fade(P().grid));
 
         auto samples = g_store.For(d.key, now - 86400 * 7, now);
         RECT sparkRect{ cardRect.right - Ui(w, 96), cardRect.top + Ui(w, 64), cardRect.right - cardPad, cardRect.top + Ui(w, 92) };
-        DrawSparkline(dc, sparkRect, samples, barFill, 1);
+        DrawSparkline(dc, sparkRect, samples, fade(baseFill), 1);
 
         // Bottom metadata line: multi-battery breakdown or drain/runtime summary
         int infoY = cardRect.bottom - cardPad - Ui(w, 20);
@@ -373,7 +493,7 @@ void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
                 compStr += d.batteries[b].name + L" " +
                            (d.batteries[b].percent >= 0 ? (std::to_wstring(d.batteries[b].percent) + L"%") : L"—");
             }
-            Text(dc, compStr, RECT{ contentLeft, infoY - Ui(w, 20), cardRect.right - cardPad, infoY }, P().text);
+            Text(dc, compStr, RECT{ contentLeft, infoY - Ui(w, 20), cardRect.right - cardPad, infoY }, fade(P().text));
         }
 
         auto drain = battery_intelligence::CalculateDrainRate(d.key, d.name, samples, d.percent, d.charging, now);
@@ -389,7 +509,7 @@ void PaintOverview(HWND w, HDC dc, const RECT& area, int64_t now) {
             statsLine = drain.statusReason;
         }
         SelectObject(dc, g_fontSmall);
-        Text(dc, statsLine, RECT{ contentLeft, infoY, cardRect.right - cardPad, infoY + Ui(w, 20) }, P().muted);
+        Text(dc, statsLine, RECT{ contentLeft, infoY, cardRect.right - cardPad, infoY + Ui(w, 20) }, fade(P().muted));
     }
 }
 
@@ -410,35 +530,48 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
 
     const int pad = Ui(w, 24);
     const int gap = Ui(w, 16);
+    const ULONGLONG tick = GetTickCount64();
+    const bool animOn = ui_motion::AnimationsEnabled();
+    const double enterElapsed = g_viewEnterTick && animOn ? static_cast<double>(tick - g_viewEnterTick) : 1000.0;
+    const double pulse = animOn ? ui_motion::EaseBreath((tick % 2400) / 2400.0) : 0.0;
+    auto staggerFor = [&](int idx) {
+        return (g_viewEnterTick && animOn) ? ui_motion::StaggerProgress(enterElapsed, idx) : 1.0;
+    };
+    auto cardShift = [&](RECT& r, double st) { OffsetRect(&r, 0, static_cast<int>(std::lround(Ui(w, 8) * (1.0 - st)))); };
+    auto fadeC = [&](COLORREF c, double st) { return st >= 0.999 ? c : ui_motion::BlendColor(P().bg, c, st); };
     int y = area.top + pad;
 
     // Header Card: Device Identity & Status
+    const double s0 = staggerFor(0);
     RECT headCard{ area.left + pad, y, area.right - pad, y + Ui(w, 88) };
-    RoundedRect(dc, headCard, P().panel, P().border, Ui(w, 12));
+    cardShift(headCard, s0);
+    RoundedRect(dc, headCard, fadeC(P().panel, s0), fadeC(P().border, s0), Ui(w, 12));
 
+    const int hy = headCard.top;
     const int iconBox = Ui(w, 28);
     SelectObject(dc, g_fontIcon);
     Text(dc, std::wstring(1, KindGlyph(d.kind)),
-         RECT{ headCard.left + Ui(w, 20), y + Ui(w, 16), headCard.left + Ui(w, 20) + iconBox, y + Ui(w, 48) },
-         P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+         RECT{ headCard.left + Ui(w, 20), hy + Ui(w, 16), headCard.left + Ui(w, 20) + iconBox, hy + Ui(w, 48) },
+         fadeC(P().muted, s0), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     SelectObject(dc, g_fontTitle);
-    RECT nameRect{ headCard.left + Ui(w, 20) + iconBox + Ui(w, 8), y + Ui(w, 16), headCard.right - Ui(w, 160), y + Ui(w, 46) };
-    Text(dc, d.name, nameRect, P().text);
+    RECT nameRect{ headCard.left + Ui(w, 20) + iconBox + Ui(w, 8), hy + Ui(w, 16), headCard.right - Ui(w, 160), hy + Ui(w, 46) };
+    Text(dc, d.name, nameRect, fadeC(P().text, s0));
 
     SelectObject(dc, g_fontSmall);
     std::wstring sub = KindToString(d.kind) + L"  ·  " + d.via + L"  ·  " +
                        (d.connected ? T(L"Connected") : T(L"Disconnected")) +
                        (d.charging ? (L"  ·  " + std::wstring(T(L"Charging"))) : L"");
-    RECT subRect{ headCard.left + Ui(w, 20) + iconBox + Ui(w, 8), y + Ui(w, 48), headCard.right - Ui(w, 160), y + Ui(w, 68) };
-    Text(dc, sub, subRect, P().muted);
+    RECT subRect{ headCard.left + Ui(w, 20) + iconBox + Ui(w, 8), hy + Ui(w, 48), headCard.right - Ui(w, 160), hy + Ui(w, 68) };
+    Text(dc, sub, subRect, fadeC(P().muted, s0));
 
     // Large battery %
     SelectObject(dc, g_fontValue);
     std::wstring pctStr = d.percent >= 0 ? (std::to_wstring(d.percent) + L"%") : L"—";
-    COLORREF pctColor = d.charging ? P().blue : (d.percent >= 0 && d.percent <= 20 ? P().red : P().text);
-    RECT bigPctRect{ headCard.right - Ui(w, 140), y + Ui(w, 16), headCard.right - Ui(w, 20), y + Ui(w, 72) };
-    Text(dc, pctStr, bigPctRect, pctColor, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    COLORREF liveBlue = d.charging && !d.full ? ui_motion::BlendColor(P().blue, P().text, 0.22 * pulse) : P().blue;
+    COLORREF pctColor = d.charging ? liveBlue : (d.percent >= 0 && d.percent <= 20 ? P().red : P().text);
+    RECT bigPctRect{ headCard.right - Ui(w, 140), hy + Ui(w, 16), headCard.right - Ui(w, 20), hy + Ui(w, 72) };
+    Text(dc, pctStr, bigPctRect, fadeC(pctColor, s0), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
     y += Ui(w, 88) + gap;
 
@@ -448,37 +581,41 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
     int leftY = y;
 
     // 1. Drain Rate Card
+    const double s1 = staggerFor(1);
     RECT drainCard{ leftX, leftY, leftX + colW, leftY + Ui(w, 128) };
-    RoundedRect(dc, drainCard, P().panel, P().border, Ui(w, 12));
+    cardShift(drainCard, s1);
+    RoundedRect(dc, drainCard, fadeC(P().panel, s1), fadeC(P().border, s1), Ui(w, 12));
     SelectObject(dc, g_fontMedium);
-    Text(dc, L"Battery drain rate", RECT{ drainCard.left + Ui(w, 16), leftY + Ui(w, 12), drainCard.right - Ui(w, 16), leftY + Ui(w, 32) }, P().muted);
+    Text(dc, L"Battery drain rate", RECT{ drainCard.left + Ui(w, 16), drainCard.top + Ui(w, 12), drainCard.right - Ui(w, 16), drainCard.top + Ui(w, 32) }, fadeC(P().muted, s1));
 
     if (drain.hasData) {
         SelectObject(dc, g_fontValue);
-        Text(dc, drain.rateLabel, RECT{ drainCard.left + Ui(w, 16), leftY + Ui(w, 36), drainCard.right - Ui(w, 16), leftY + Ui(w, 72) }, P().blue);
+        Text(dc, drain.rateLabel, RECT{ drainCard.left + Ui(w, 16), drainCard.top + Ui(w, 36), drainCard.right - Ui(w, 16), drainCard.top + Ui(w, 72) }, fadeC(P().blue, s1));
         SelectObject(dc, g_fontSmall);
-        Text(dc, drain.summaryMessage, RECT{ drainCard.left + Ui(w, 16), leftY + Ui(w, 76), drainCard.right - Ui(w, 16), leftY + Ui(w, 116) }, P().muted, DT_LEFT | DT_WORDBREAK);
+        Text(dc, drain.summaryMessage, RECT{ drainCard.left + Ui(w, 16), drainCard.top + Ui(w, 76), drainCard.right - Ui(w, 16), drainCard.top + Ui(w, 116) }, fadeC(P().muted, s1), DT_LEFT | DT_WORDBREAK);
     } else {
         SelectObject(dc, g_fontRegular);
         std::wstring msg = drain.statusReason.empty() ? L"Insufficient reliable history" : drain.statusReason;
-        Text(dc, msg, RECT{ drainCard.left + Ui(w, 16), leftY + Ui(w, 44), drainCard.right - Ui(w, 16), leftY + Ui(w, 88) }, P().muted, DT_LEFT | DT_WORDBREAK);
+        Text(dc, msg, RECT{ drainCard.left + Ui(w, 16), drainCard.top + Ui(w, 44), drainCard.right - Ui(w, 16), drainCard.top + Ui(w, 88) }, fadeC(P().muted, s1), DT_LEFT | DT_WORDBREAK);
     }
     leftY += Ui(w, 128) + gap;
 
     // 2. Full-Charge Runtime & Battery Health Card
+    const double s2 = staggerFor(2);
     RECT runtimeCard{ leftX, leftY, leftX + colW, leftY + Ui(w, 148) };
-    RoundedRect(dc, runtimeCard, P().panel, P().border, Ui(w, 12));
+    cardShift(runtimeCard, s2);
+    RoundedRect(dc, runtimeCard, fadeC(P().panel, s2), fadeC(P().border, s2), Ui(w, 12));
     SelectObject(dc, g_fontMedium);
-    Text(dc, L"Full-charge runtime & health", RECT{ runtimeCard.left + Ui(w, 16), leftY + Ui(w, 12), runtimeCard.right - Ui(w, 16), leftY + Ui(w, 32) }, P().muted);
+    Text(dc, L"Full-charge runtime & health", RECT{ runtimeCard.left + Ui(w, 16), runtimeCard.top + Ui(w, 12), runtimeCard.right - Ui(w, 16), runtimeCard.top + Ui(w, 32) }, fadeC(P().muted, s2));
 
     SelectObject(dc, g_fontRegular);
     std::wstring runStr = fullRun.hasEstimate ? fullRun.displayLabel : L"Estimated runtime: collecting data";
-    Text(dc, runStr, RECT{ runtimeCard.left + Ui(w, 16), leftY + Ui(w, 36), runtimeCard.right - Ui(w, 16), leftY + Ui(w, 58) }, P().text);
+    Text(dc, runStr, RECT{ runtimeCard.left + Ui(w, 16), runtimeCard.top + Ui(w, 36), runtimeCard.right - Ui(w, 16), runtimeCard.top + Ui(w, 58) }, fadeC(P().text, s2));
 
     if (fullRun.hasEstimate) {
         SelectObject(dc, g_fontSmall);
         std::wstring sessDetail = fullRun.recentLabel + L"  ·  " + fullRun.averageLabel;
-        Text(dc, sessDetail, RECT{ runtimeCard.left + Ui(w, 16), leftY + Ui(w, 60), runtimeCard.right - Ui(w, 16), leftY + Ui(w, 80) }, P().muted);
+        Text(dc, sessDetail, RECT{ runtimeCard.left + Ui(w, 16), runtimeCard.top + Ui(w, 60), runtimeCard.right - Ui(w, 16), runtimeCard.top + Ui(w, 80) }, fadeC(P().muted, s2));
     }
 
     SelectObject(dc, g_fontRegular);
@@ -489,31 +626,33 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
             { L"design", std::to_wstring(health.designCapacityMwh) }
         });
     }
-    Text(dc, healthStr, RECT{ runtimeCard.left + Ui(w, 16), leftY + Ui(w, 88), runtimeCard.right - Ui(w, 16), leftY + Ui(w, 112) },
-         health.supported ? P().green : P().muted);
+    Text(dc, healthStr, RECT{ runtimeCard.left + Ui(w, 16), runtimeCard.top + Ui(w, 88), runtimeCard.right - Ui(w, 16), runtimeCard.top + Ui(w, 112) },
+         fadeC(health.supported ? P().green : P().muted, s2));
 
     SelectObject(dc, g_fontSmall);
     Text(dc, L"Health tracking applies only when hardware reports capacity data",
-         RECT{ runtimeCard.left + Ui(w, 16), leftY + Ui(w, 116), runtimeCard.right - Ui(w, 16), leftY + Ui(w, 136) }, P().subtle);
+         RECT{ runtimeCard.left + Ui(w, 16), runtimeCard.top + Ui(w, 116), runtimeCard.right - Ui(w, 16), runtimeCard.top + Ui(w, 136) }, fadeC(P().subtle, s2));
 
     leftY += Ui(w, 148) + gap;
 
     // Multi-battery component card if applicable
     if (!d.batteries.empty()) {
+        const double s3 = staggerFor(3);
         int compH = Ui(w, 44) + static_cast<int>(d.batteries.size()) * Ui(w, 24);
         RECT compCard{ leftX, leftY, leftX + colW, leftY + compH };
-        RoundedRect(dc, compCard, P().panel, P().border, Ui(w, 12));
+        cardShift(compCard, s3);
+        RoundedRect(dc, compCard, fadeC(P().panel, s3), fadeC(P().border, s3), Ui(w, 12));
         SelectObject(dc, g_fontMedium);
-        Text(dc, L"Battery components", RECT{ compCard.left + Ui(w, 16), leftY + Ui(w, 12), compCard.right - Ui(w, 16), leftY + Ui(w, 32) }, P().muted);
+        Text(dc, L"Battery components", RECT{ compCard.left + Ui(w, 16), compCard.top + Ui(w, 12), compCard.right - Ui(w, 16), compCard.top + Ui(w, 32) }, fadeC(P().muted, s3));
 
-        int cy = leftY + Ui(w, 36);
+        int cy = compCard.top + Ui(w, 36);
         SelectObject(dc, g_fontRegular);
         for (const auto& b : d.batteries) {
             std::wstring pctText = b.percent >= 0 ? (std::to_wstring(b.percent) + L"%") : L"—";
             if (b.charging) pctText += L" (charging)";
-            Text(dc, b.name, RECT{ compCard.left + Ui(w, 16), cy, compCard.right - Ui(w, 130), cy + Ui(w, 22) }, P().text);
+            Text(dc, b.name, RECT{ compCard.left + Ui(w, 16), cy, compCard.right - Ui(w, 130), cy + Ui(w, 22) }, fadeC(P().text, s3));
             Text(dc, pctText, RECT{ compCard.right - Ui(w, 126), cy, compCard.right - Ui(w, 16), cy + Ui(w, 22) },
-                 b.charging ? P().blue : P().text, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                 fadeC(b.charging ? P().blue : P().text, s3), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             cy += Ui(w, 24);
         }
     }
@@ -524,46 +663,48 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
 
     // 1. History Chart Card
     RECT chartCard{ rightX, rightY, rightX + colW, rightY + Ui(w, 200) };
-    RoundedRect(dc, chartCard, P().panel, P().border, Ui(w, 12));
+    cardShift(chartCard, s1);
+    RoundedRect(dc, chartCard, fadeC(P().panel, s1), fadeC(P().border, s1), Ui(w, 12));
     SelectObject(dc, g_fontMedium);
-    Text(dc, L"Battery history (last 7 days)", RECT{ chartCard.left + Ui(w, 16), rightY + Ui(w, 12), chartCard.right - Ui(w, 16), rightY + Ui(w, 32) }, P().muted);
+    Text(dc, L"Battery history (last 7 days)", RECT{ chartCard.left + Ui(w, 16), chartCard.top + Ui(w, 12), chartCard.right - Ui(w, 16), chartCard.top + Ui(w, 32) }, fadeC(P().muted, s1));
 
-    RECT plotArea{ chartCard.left + Ui(w, 16), rightY + Ui(w, 40), chartCard.right - Ui(w, 16), chartCard.bottom - Ui(w, 32) };
-    RoundedRect(dc, plotArea, P().card, P().grid, Ui(w, 8));
+    RECT plotArea{ chartCard.left + Ui(w, 16), chartCard.top + Ui(w, 40), chartCard.right - Ui(w, 16), chartCard.bottom - Ui(w, 32) };
+    RoundedRect(dc, plotArea, fadeC(P().card, s1), fadeC(P().grid, s1), Ui(w, 8));
     for (int i = 1; i <= 3; ++i) {
         int gy = plotArea.top + (plotArea.bottom - plotArea.top) * i / 4;
-        Hairline(dc, plotArea.left + 1, gy, plotArea.right - 1, gy, P().grid);
+        Hairline(dc, plotArea.left + 1, gy, plotArea.right - 1, gy, fadeC(P().grid, s1));
     }
-    DrawSparkline(dc, plotArea, samples, P().blue, 2);
+    DrawSparkline(dc, plotArea, samples, fadeC(P().blue, s1), 2);
 
     SelectObject(dc, g_fontSmall);
-    Text(dc, T(L"7 days ago"), RECT{ plotArea.left, chartCard.bottom - Ui(w, 26), plotArea.left + Ui(w, 100), chartCard.bottom - Ui(w, 6) }, P().subtle);
-    Text(dc, T(L"Now"), RECT{ plotArea.right - Ui(w, 60), chartCard.bottom - Ui(w, 26), plotArea.right, chartCard.bottom - Ui(w, 6) }, P().subtle, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    Text(dc, T(L"7 days ago"), RECT{ plotArea.left, chartCard.bottom - Ui(w, 26), plotArea.left + Ui(w, 100), chartCard.bottom - Ui(w, 6) }, fadeC(P().subtle, s1));
+    Text(dc, T(L"Now"), RECT{ plotArea.right - Ui(w, 60), chartCard.bottom - Ui(w, 26), plotArea.right, chartCard.bottom - Ui(w, 6) }, fadeC(P().subtle, s1), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
     rightY += Ui(w, 200) + gap;
 
     // 2. Charging Sessions for this Device
     RECT chgCard{ rightX, rightY, rightX + colW, rightY + Ui(w, 184) };
-    RoundedRect(dc, chgCard, P().panel, P().border, Ui(w, 12));
+    cardShift(chgCard, s2);
+    RoundedRect(dc, chgCard, fadeC(P().panel, s2), fadeC(P().border, s2), Ui(w, 12));
     SelectObject(dc, g_fontMedium);
-    Text(dc, L"Recent charging sessions", RECT{ chgCard.left + Ui(w, 16), rightY + Ui(w, 12), chgCard.right - Ui(w, 16), rightY + Ui(w, 32) }, P().muted);
+    Text(dc, L"Recent charging sessions", RECT{ chgCard.left + Ui(w, 16), chgCard.top + Ui(w, 12), chgCard.right - Ui(w, 16), chgCard.top + Ui(w, 32) }, fadeC(P().muted, s2));
 
     SelectObject(dc, g_fontSmall);
-    int rowY = rightY + Ui(w, 40);
+    int rowY = chgCard.top + Ui(w, 40);
     if (chargeList.empty()) {
-        Text(dc, L"No charging sessions recorded yet", RECT{ chgCard.left + Ui(w, 16), rowY, chgCard.right - Ui(w, 16), rowY + Ui(w, 24) }, P().muted);
+        Text(dc, L"No charging sessions recorded yet", RECT{ chgCard.left + Ui(w, 16), rowY, chgCard.right - Ui(w, 16), rowY + Ui(w, 24) }, fadeC(P().muted, s2));
     } else {
         const int c1 = chgCard.left + Ui(w, 16);
         const int c2 = chgCard.left + Ui(w, 88);
         const int c3 = chgCard.left + Ui(w, 188);
         const int c4 = chgCard.left + Ui(w, 256);
         const int cEnd = chgCard.right - Ui(w, 16);
-        Text(dc, L"Date", RECT{ c1, rowY, c2 - Ui(w, 4), rowY + Ui(w, 20) }, P().subtle);
-        Text(dc, L"Range", RECT{ c2, rowY, c3 - Ui(w, 4), rowY + Ui(w, 20) }, P().subtle);
-        Text(dc, L"Duration", RECT{ c3, rowY, c4 - Ui(w, 4), rowY + Ui(w, 20) }, P().subtle, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-        Text(dc, L"Status", RECT{ c4 + Ui(w, 8), rowY, cEnd, rowY + Ui(w, 20) }, P().subtle, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        Text(dc, L"Date", RECT{ c1, rowY, c2 - Ui(w, 4), rowY + Ui(w, 20) }, fadeC(P().subtle, s2));
+        Text(dc, L"Range", RECT{ c2, rowY, c3 - Ui(w, 4), rowY + Ui(w, 20) }, fadeC(P().subtle, s2));
+        Text(dc, L"Duration", RECT{ c3, rowY, c4 - Ui(w, 4), rowY + Ui(w, 20) }, fadeC(P().subtle, s2), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        Text(dc, L"Status", RECT{ c4 + Ui(w, 8), rowY, cEnd, rowY + Ui(w, 20) }, fadeC(P().subtle, s2), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
         rowY += Ui(w, 24);
-        Hairline(dc, c1, rowY - Ui(w, 2), cEnd, rowY - Ui(w, 2), P().grid);
+        Hairline(dc, c1, rowY - Ui(w, 2), cEnd, rowY - Ui(w, 2), fadeC(P().grid, s2));
 
         size_t showCount = std::min<size_t>(chargeList.size(), 4);
         for (size_t s = 0; s < showCount; ++s) {
@@ -578,10 +719,10 @@ void PaintDetails(HWND w, HDC dc, const RECT& area, int64_t now) {
             std::wstring dur = std::to_wstring(sess.durationMinutes) + L" min";
             std::wstring status = sess.completed ? L"Completed" : L"Interrupted";
 
-            Text(dc, dateBuf, RECT{ c1, rowY, c2 - Ui(w, 4), rowY + Ui(w, 24) }, P().muted);
-            Text(dc, range, RECT{ c2, rowY, c3 - Ui(w, 4), rowY + Ui(w, 24) }, P().text);
-            Text(dc, dur, RECT{ c3, rowY, c4 - Ui(w, 4), rowY + Ui(w, 24) }, P().text, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            Text(dc, status, RECT{ c4 + Ui(w, 8), rowY, cEnd, rowY + Ui(w, 24) }, sess.completed ? P().green : P().muted, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            Text(dc, dateBuf, RECT{ c1, rowY, c2 - Ui(w, 4), rowY + Ui(w, 24) }, fadeC(P().muted, s2));
+            Text(dc, range, RECT{ c2, rowY, c3 - Ui(w, 4), rowY + Ui(w, 24) }, fadeC(P().text, s2));
+            Text(dc, dur, RECT{ c3, rowY, c4 - Ui(w, 4), rowY + Ui(w, 24) }, fadeC(P().text, s2), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            Text(dc, status, RECT{ c4 + Ui(w, 8), rowY, cEnd, rowY + Ui(w, 24) }, fadeC(sess.completed ? P().green : P().muted, s2), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             rowY += Ui(w, 26);
         }
     }
@@ -643,9 +784,12 @@ void PaintComparison(HWND w, HDC dc, const RECT& area, int64_t now) {
     SelectObject(dc, g_fontRegular);
     for (size_t i = 0; i < limit; ++i) {
         const auto& item = list[i];
-        if (static_cast<int>(i) == g_hoverRow) {
+        double rowHover = (i < g_rowHover.size()) ? g_rowHover[i] : (static_cast<int>(i) == g_hoverRow ? 1.0 : 0.0);
+        COLORREF zebra = (i % 2 == 1) ? ui_motion::BlendColor(P().panel, P().card, 0.35) : P().panel;
+        COLORREF rowBg = ui_motion::BlendColor(zebra, P().hover, rowHover);
+        if (rowBg != P().panel) {
             RECT hr{ tableBox.left + 2, y + 1, tableBox.right - 2, y + rowH - 1 };
-            RoundedRect(dc, hr, P().hover, P().hover, Ui(w, 6));
+            RoundedRect(dc, hr, rowBg, rowBg, Ui(w, 6));
         }
         Text(dc, item.name, RECT{ c1, y, c2 - Ui(w, 8), y + rowH }, P().text);
         Text(dc, KindToString(item.kind), RECT{ c2, y, c3 - Ui(w, 8), y + rowH }, P().muted);
@@ -705,9 +849,12 @@ void PaintChargingHistory(HWND w, HDC dc, const RECT& area) {
     SelectObject(dc, g_fontRegular);
     for (size_t i = 0; i < limit; ++i) {
         const auto& s = sessions[i];
-        if (static_cast<int>(i) == g_hoverRow) {
+        double rowHover = (i < g_rowHover.size()) ? g_rowHover[i] : (static_cast<int>(i) == g_hoverRow ? 1.0 : 0.0);
+        COLORREF zebra = (i % 2 == 1) ? ui_motion::BlendColor(P().panel, P().card, 0.35) : P().panel;
+        COLORREF rowBg = ui_motion::BlendColor(zebra, P().hover, rowHover);
+        if (rowBg != P().panel) {
             RECT hr{ tableBox.left + 2, y + 1, tableBox.right - 2, y + rowH - 1 };
-            RoundedRect(dc, hr, P().hover, P().hover, Ui(w, 6));
+            RoundedRect(dc, hr, rowBg, rowBg, Ui(w, 6));
         }
 
         std::time_t t = static_cast<std::time_t>(s.startTime);
@@ -766,15 +913,27 @@ void PaintDashboard(HWND w) {
     for (int i = 0; i < 4; ++i) {
         const RECT& tabR = tabs[i].rect;
         bool isActive = (i == g_selectedTab);
-        bool isHovered = (i == g_hoverTab);
-        COLORREF tabBg = isActive ? P().activeTab : (isHovered ? P().hover : P().panel);
-        COLORREF tabBorder = isActive ? P().border : tabBg;
+        double hoverAmt = std::clamp(g_tabHover[i], 0.0, 1.0);
+        COLORREF baseBg = isActive ? P().activeTab : P().panel;
+        COLORREF tabBg = ui_motion::BlendColor(baseBg, P().hover, isActive ? 0.0 : hoverAmt);
+        COLORREF tabBorder = isActive ? P().border : ui_motion::BlendColor(tabBg, P().border, 0.35 * hoverAmt);
         RoundedRect(memDC, tabR, tabBg, tabBorder, Ui(w, 8));
-        if (isActive) {
-            Hairline(memDC, tabR.left + Ui(w, 12), tabR.bottom - 2, tabR.right - Ui(w, 12), tabR.bottom - 2, P().blue);
-        }
         SelectObject(memDC, isActive ? g_fontMedium : g_fontRegular);
-        Text(memDC, tabs[i].title, tabR, isActive ? P().text : P().muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        COLORREF txtCol = isActive ? P().text : ui_motion::BlendColor(P().muted, P().text, 0.55 * hoverAmt);
+        Text(memDC, tabs[i].title, tabR, txtCol, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+    {   // Gliding active tab underline
+        double pos = std::clamp(g_tabSlide.value, 0.0, 3.0);
+        int i0 = std::clamp(static_cast<int>(std::floor(pos)), 0, 3);
+        int i1 = std::clamp(i0 + 1, 0, 3);
+        double frac = pos - i0;
+        int indL = static_cast<int>(std::lround(ui_motion::Lerp((double)tabs[i0].rect.left, (double)tabs[i1].rect.left, frac))) + Ui(w, 12);
+        int indR = static_cast<int>(std::lround(ui_motion::Lerp((double)tabs[i0].rect.right, (double)tabs[i1].rect.right, frac))) - Ui(w, 12);
+        int indY = tabs[i0].rect.bottom - 2;
+        if (indR > indL) {
+            Hairline(memDC, indL, indY, indR, indY, P().blue);
+            Hairline(memDC, indL, indY - 1, indR, indY - 1, P().blue);
+        }
     }
 
     // View Content Area
@@ -830,8 +989,27 @@ void UpdateHover(HWND w, int x, int y) {
         g_hoverTab = nextTab;
         g_hoverCard = nextCard;
         g_hoverRow = nextRow;
-        InvalidateRect(w, nullptr, FALSE);
+        if (!ui_motion::AnimationsEnabled()) {
+            StepDashboardMotion(GetTickCount64(), true);
+            InvalidateRect(w, nullptr, FALSE);
+        } else {
+            SyncAnimTimer(w);
+        }
     }
+}
+
+void SwitchTab(HWND w, int nextTab) {
+    nextTab = std::clamp(nextTab, 0, 3);
+    if (nextTab == g_selectedTab) return;
+    g_selectedTab = nextTab;
+    g_hoverCard = g_hoverRow = -1;
+    g_tableRowCount = 0;
+    std::fill(g_cardHover.begin(), g_cardHover.end(), 0.0);
+    std::fill(g_rowHover.begin(), g_rowHover.end(), 0.0);
+    g_tabSlide.SetTarget(static_cast<double>(nextTab), ui_motion::kTabGlideMs, GetTickCount64(), false,
+                         ui_motion::AnimationsEnabled());
+    TriggerViewEntrance(w);
+    InvalidateRect(w, nullptr, FALSE);
 }
 
 void OnClick(HWND w, int x, int y) {
@@ -843,10 +1021,7 @@ void OnClick(HWND w, int x, int y) {
         POINT pt{ x, y };
         for (int i = 0; i < 4; ++i) {
             if (PtInRect(&tabs[i].rect, pt)) {
-                g_selectedTab = i;
-                g_hoverCard = g_hoverRow = -1;
-                g_tableRowCount = 0;
-                InvalidateRect(w, nullptr, FALSE);
+                SwitchTab(w, i);
                 return;
             }
         }
@@ -859,9 +1034,7 @@ void OnClick(HWND w, int x, int y) {
             if (cardRect.bottom > area.bottom + Ui(w, 80)) break;
             if (PtInRect(&cardRect, pt)) {
                 g_selectedDeviceIndex = static_cast<int>(i);
-                g_selectedTab = 1;
-                g_hoverCard = g_hoverRow = -1;
-                InvalidateRect(w, nullptr, FALSE);
+                SwitchTab(w, 1);
                 return;
             }
         }
@@ -873,7 +1046,24 @@ LRESULT CALLBACK DashboardProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE: {
             ApplyTheme(w);
             CreateFonts(w);
+            g_tabSlide.Snap(static_cast<double>(g_selectedTab));
+            TriggerViewEntrance(w);
             return 0;
+        }
+        case WM_TIMER: {
+            if (wp == kAnimTimer) {
+                StepDashboardMotion(GetTickCount64(), false);
+                SyncAnimTimer(w);
+                InvalidateRect(w, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (wp == VK_ESCAPE) { DestroyWindow(w); return 0; }
+            if (wp == VK_LEFT) { SwitchTab(w, (g_selectedTab + 3) % 4); return 0; }
+            if (wp == VK_RIGHT) { SwitchTab(w, (g_selectedTab + 1) % 4); return 0; }
+            if (wp >= '1' && wp <= '4') { SwitchTab(w, static_cast<int>(wp - '1')); return 0; }
+            break;
         }
         case WM_DPICHANGED: {
             DestroyFonts();
@@ -905,7 +1095,12 @@ LRESULT CALLBACK DashboardProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             g_trackingMouse = false;
             if (g_hoverTab != -1 || g_hoverCard != -1 || g_hoverRow != -1) {
                 g_hoverTab = g_hoverCard = g_hoverRow = -1;
-                InvalidateRect(w, nullptr, FALSE);
+                if (!ui_motion::AnimationsEnabled()) {
+                    StepDashboardMotion(GetTickCount64(), true);
+                    InvalidateRect(w, nullptr, FALSE);
+                } else {
+                    SyncAnimTimer(w);
+                }
             }
             return 0;
         }
@@ -922,8 +1117,13 @@ LRESULT CALLBACK DashboardProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE: {
+            SyncAnimTimer(w);
             InvalidateRect(w, nullptr, FALSE);
             return 0;
+        }
+        case WM_SHOWWINDOW: {
+            SyncAnimTimer(w);
+            break;
         }
         case WM_PAINT: {
             PaintDashboard(w);
@@ -935,10 +1135,16 @@ LRESULT CALLBACK DashboardProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
+            if (g_timerInterval) { KillTimer(w, kAnimTimer); g_timerInterval = 0; }
             g_dashWnd = nullptr;
             g_trackingMouse = false;
             g_hoverTab = g_hoverCard = g_hoverRow = -1;
+            std::fill(std::begin(g_tabHover), std::end(g_tabHover), 0.0);
+            g_cardHover.clear();
+            g_rowHover.clear();
             g_tableRowCount = 0;
+            g_viewEnterTick = 0;
+            g_lastStepTick = 0;
             DestroyFonts();
             return 0;
         }
@@ -996,6 +1202,7 @@ void UpdateDevices(const std::vector<DeviceStatus>& devices, const battery_histo
         g_selectedDeviceIndex = 0;
     }
     if (g_dashWnd && IsWindow(g_dashWnd)) {
+        SyncAnimTimer(g_dashWnd);
         InvalidateRect(g_dashWnd, nullptr, FALSE);
     }
 }
@@ -1004,10 +1211,8 @@ void SelectDevice(const std::wstring& key) {
     for (size_t i = 0; i < g_devices.size(); ++i) {
         if (g_devices[i].key == key) {
             g_selectedDeviceIndex = static_cast<int>(i);
-            g_selectedTab = 1; // Details tab
-            if (g_dashWnd && IsWindow(g_dashWnd)) {
-                InvalidateRect(g_dashWnd, nullptr, FALSE);
-            }
+            if (g_dashWnd && IsWindow(g_dashWnd)) SwitchTab(g_dashWnd, 1);
+            else { g_selectedTab = 1; g_tabSlide.Snap(1.0); }
             break;
         }
     }
