@@ -19,11 +19,22 @@ using app_volume::ToScalar;
 
 constexpr UINT WM_APPVOL = WM_APP + 21;  // from app_volume: the snapshot changed
 constexpr UINT_PTR kWatchTimer = 1;      // backup for click-outside when Windows kept us out of the foreground
+constexpr UINT_PTR kFadeTimer = 2;       // self-stopping opacity fade
+constexpr DWORD kFadeInMs = 150;
+constexpr DWORD kFadeOutMs = 110;
 const wchar_t* kClass = L"WirelessBatteryVolumeMixer";
 
 HINSTANCE g_inst;
 HWND g_wnd;
 bool g_light;
+bool g_open = false;
+bool g_closing = false;
+HBITMAP g_cacheBmp = nullptr;
+SIZE g_cacheSize{};
+POINT g_cachePos{};
+BYTE g_alpha = 0, g_startAlpha = 0, g_targetAlpha = 0;
+ULONGLONG g_animStart = 0;
+DWORD g_animDur = 0;
 bool g_single;           // one app (from the Now Playing strip) instead of the mixer
 std::wstring g_singleKey;
 RECT g_anchor{};
@@ -347,13 +358,45 @@ void FlipMute(const Row& r) {
 
 using app_volume::LevelGlyph;
 
+void FreeCache() {
+    if (g_cacheBmp) {
+        DeleteObject(g_cacheBmp);
+        g_cacheBmp = nullptr;
+    }
+    g_cacheSize = {};
+}
+
+bool PresentAlpha(BYTE alpha) {
+    if (!g_wnd || !g_cacheBmp || g_cacheSize.cx <= 0 || g_cacheSize.cy <= 0) return false;
+    HDC screen = GetDC(nullptr);
+    HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
+    bool ok = false;
+    if (screen && mem) {
+        HGDIOBJ ob = SelectObject(mem, g_cacheBmp);
+        SIZE sz = g_cacheSize;
+        POINT src{ 0, 0 }, dst = g_cachePos;
+        BLENDFUNCTION bf{ AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
+        ok = UpdateLayeredWindow(g_wnd, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA) != FALSE;
+        SelectObject(mem, ob);
+    }
+    if (mem) DeleteDC(mem);
+    if (screen) ReleaseDC(nullptr, screen);
+    return ok;
+}
+
+double EaseOutCubic(double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    double u = 1.0 - t;
+    return 1.0 - u * u * u;
+}
+
 void Render();
 
 void Close() {
-    if (!g_wnd || !IsWindowVisible(g_wnd)) return;
+    if (!g_wnd || !g_open || g_closing) return;
+    g_closing = true;
     if (GetCapture() == g_wnd) ReleaseCapture();
     KillTimer(g_wnd, kWatchTimer);
-    ShowWindow(g_wnd, SW_HIDE);
     app_volume::Unsubscribe(g_wnd);
     g_closedAt = GetTickCount64();
     g_closedSingle = g_single;
@@ -362,10 +405,22 @@ void Close() {
     g_hotPart = kNoPart;
     g_keyboard = false;
     g_pending.clear();
+    if (!g_cacheBmp || !IsWindowVisible(g_wnd) || g_alpha == 0) {
+        g_open = false;
+        g_closing = false;
+        KillTimer(g_wnd, kFadeTimer);
+        ShowWindow(g_wnd, SW_HIDE);
+        return;
+    }
+    g_startAlpha = g_alpha;
+    g_targetAlpha = 0;
+    g_animStart = GetTickCount64();
+    g_animDur = kFadeOutMs;
+    SetTimer(g_wnd, kFadeTimer, 16, nullptr);
 }
 
 void Render() {
-    if (!g_wnd || !IsWindowVisible(g_wnd)) return;
+    if (!g_wnd || !g_open) return;
     g_snap = app_volume::Get();
 
     UINT edge = ABE_BOTTOM;
@@ -383,13 +438,14 @@ void Render() {
     Rgb accentBg;
     const bool accented = TaskbarAccent(accentBg);
     const bool light = accented ? IsBright(accentBg) : g_light;
-    const Rgb fg = light ? Rgb{ 27, 27, 27 } : Rgb{ 242, 242, 242 };
-    const Rgb bg = accented ? accentBg : light ? Rgb{ 249, 249, 249 } : Rgb{ 44, 44, 44 };
-    const Rgb border = accented ? Mix(accentBg, fg, 22) : light ? Rgb{ 222, 222, 222 } : Rgb{ 66, 66, 66 };
-    const Rgb sub = accented ? Mix(fg, accentBg, 30) : light ? Rgb{ 96, 96, 96 } : Rgb{ 170, 170, 170 };
+    const Rgb fg = light ? Rgb{ 23, 23, 23 } : Rgb{ 237, 237, 237 };
+    const Rgb bg = accented ? accentBg : light ? Rgb{ 250, 250, 250 } : Rgb{ 32, 32, 34 };
+    const Rgb border = accented ? Mix(accentBg, fg, 22) : fg;
+    const double borderAlpha = accented ? 1.0 : 0.09;
+    const Rgb sub = accented ? Mix(fg, accentBg, 30) : light ? Rgb{ 82, 82, 82 } : Rgb{ 161, 161, 166 };
     const Rgb plate = light ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
     const Rgb fill = accented ? fg : SliderAccent(light);
-    const Rgb thumb = accented ? Mix(bg, fg, 12) : light ? Rgb{ 255, 255, 255 } : Rgb{ 69, 69, 69 };
+    const Rgb thumb = accented ? Mix(bg, fg, 12) : light ? Rgb{ 255, 255, 255 } : Rgb{ 52, 52, 56 };
     const Rgb onFill = IsBright(fill) ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 };
 
     HFONT icons = MakeFont(Px(16), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
@@ -401,7 +457,7 @@ void Render() {
 
     // Layout
     const int W = Px(g_single ? 320 : 360), rowH = Px(56), gap = Px(12);
-    const int headerH = g_single ? 0 : Px(40), footerH = g_single ? 0 : Px(44), sepH = g_single ? 0 : Px(9);
+    const int headerH = g_single ? 0 : Px(40), footerH = g_single ? 0 : Px(44), sepH = g_single ? 0 : Px(8);
     const int masterH = g_single ? 0 : rowH;
     const int emptyH = Px(44);
     const int listFull = apps.empty() ? emptyH : (int)apps.size() * rowH;
@@ -414,16 +470,17 @@ void Render() {
     g_scroll = std::min(std::max(0, g_scroll), g_maxScroll);
 
     Canvas cv(W, H);
-    cv.Round(0, 0, W, H, Px(8), border, 1);
-    cv.Round(1, 1, W - 2, H - 2, Px(8) - 1, bg, 1);
+    const int radius = Px(12);
+    cv.Round(0, 0, W, H, radius, bg, 1);
+    cv.Ring(0, 0, W, H, radius, 1, border, borderAlpha);
 
     g_rows.clear();
     auto drawRow = [&](Row r, int y, const app_volume::App* app) {
         const int iconSz = Px(24), muteSz = Px(36), thumbR = Px(10);
-        r.row = RECT{ Px(4), y, W - Px(4), y + rowH };
-        const int iconX = Px(14), iconY = y + (rowH - iconSz) / 2, textX = iconX + iconSz + Px(12);
-        r.mute = RECT{ W - Px(10) - muteSz, y + (rowH - muteSz) / 2, W - Px(10), y + (rowH - muteSz) / 2 + muteSz };
-        const int right = r.mute.left - Px(6);
+        r.row = RECT{ Px(8), y, W - Px(8), y + rowH };
+        const int iconX = Px(16), iconY = y + (rowH - iconSz) / 2, textX = iconX + iconSz + Px(12);
+        r.mute = RECT{ W - Px(12) - muteSz, y + (rowH - muteSz) / 2, W - Px(12), y + (rowH - muteSz) / 2 + muteSz };
+        const int right = r.mute.left - Px(8);
         const int cy = y + Px(37);
         r.x0 = textX + thumbR;
         r.x1 = right - thumbR;
@@ -431,7 +488,8 @@ void Render() {
         const int idx = (int)g_rows.size();
         const bool hot = g_hotRow == idx, dragging = g_dragRow == idx;
 
-        if (g_keyboard && g_focus == idx) cv.Ring(r.row.left, r.row.top + Px(2), r.row.right - r.row.left, rowH - Px(4), Px(6), Px(2), fg, 0.9);
+        if (g_keyboard && g_focus == idx) cv.Ring(r.row.left, r.row.top + Px(2), r.row.right - r.row.left, rowH - Px(4), Px(8), Px(2), fg, 0.9);
+        else if (hot) cv.Round(r.row.left, r.row.top + Px(2), r.row.right - r.row.left, rowH - Px(4), Px(8), plate, light ? 0.035 : 0.05);
         // icon
         if (r.master) {
             Text(cv, std::wstring(1, (wchar_t)0xE7F5), bigIcons, fg, RECT{ iconX - Px(4), iconY - Px(4), iconX + iconSz + Px(4), iconY + iconSz + Px(4) },
@@ -483,7 +541,7 @@ void Render() {
         if (g_snap.masterPresent) drawRow(m, y, nullptr);
         else Text(cv, T(L"No playback device found"), body, sub, RECT{ Px(16), y, W - Px(16), y + masterH }, DT_LEFT | DT_VCENTER);
         y += masterH;
-        cv.Round(Px(12), y + Px(4), W - Px(24), 1, 0, border, 1);
+        cv.Round(Px(12), y + Px(4), W - Px(24), 1, 0, border, borderAlpha);
         y += sepH;
     }
     g_list = RECT{ 0, y, W, y + listH };
@@ -510,7 +568,7 @@ void Render() {
     }
     g_rememberBox = g_link = RECT{};
     if (!g_single) {
-        cv.Round(Px(12), y, W - Px(24), 1, 0, border, 1);
+        cv.Round(Px(12), y, W - Px(24), 1, 0, border, borderAlpha);
         // "Remember app volumes" check box
         const bool on = app_volume::Remember();
         const int box = Px(18), bx = Px(16), by = y + (footerH - box) / 2;
@@ -523,8 +581,7 @@ void Render() {
             cv.Round(bx, by, box, box, Px(4), fill, 1);
             Text(cv, std::wstring(1, (wchar_t)0xE73E), tiny, onFill, RECT{ bx, by, bx + box, by + box }, DT_CENTER | DT_VCENTER);  // CheckMark
         } else {
-            cv.Round(bx, by, box, box, Px(4), sub, 1);
-            cv.Round(bx + 1, by + 1, box - 2, box - 2, Px(4) - 1, bg, 1);
+            cv.Ring(bx, by, box, box, Px(4), 1, sub, 1);
         }
         Text(cv, rem, body, fg, RECT{ bx + box + Px(8), y, bx + box + Px(8) + remW + Px(2), y + footerH }, DT_LEFT | DT_VCENTER);
         // "Volume mixer" opens Windows' own mixer
@@ -558,23 +615,23 @@ void Render() {
     top = std::max((int)mi.rcMonitor.top + Px(4), std::min(top, (int)mi.rcMonitor.bottom - Px(4) - H));
 
     HDC screen = GetDC(nullptr);
-    HDC mem = CreateCompatibleDC(screen);
+    HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
     BITMAPINFO bi{};
     bi.bmiHeader = { sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB };
     void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (bmp) {
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (bmp && bits) {
         memcpy(bits, cv.px.data(), (size_t)W * H * 4);
-        HGDIOBJ ob = SelectObject(mem, bmp);
-        SIZE sz{ W, H };
-        POINT src{ 0, 0 }, dst{ x, top };
-        BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        UpdateLayeredWindow(g_wnd, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
-        SelectObject(mem, ob);
+        FreeCache();
+        g_cacheBmp = bmp;
+        g_cacheSize = { W, H };
+        g_cachePos = { x, top };
+    } else if (bmp) {
         DeleteObject(bmp);
     }
-    DeleteDC(mem);
-    ReleaseDC(nullptr, screen);
+    if (mem) DeleteDC(mem);
+    if (screen) ReleaseDC(nullptr, screen);
+    PresentAlpha(g_alpha);
 }
 
 // ---- input --------------------------------------------------------------------------------------
@@ -644,6 +701,22 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 GetWindowRect(h, &wr);
                 bool down = (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000;
                 if (down && !PtInRect(&wr, p) && GetCapture() != h) Close();
+            } else if (wp == kFadeTimer) {
+                double t = g_animDur ? (double)(GetTickCount64() - g_animStart) / g_animDur : 1.0;
+                if (t >= 1.0) {
+                    g_alpha = g_targetAlpha;
+                    KillTimer(h, kFadeTimer);
+                } else {
+                    double e = EaseOutCubic(t);
+                    g_alpha = (BYTE)std::clamp<int>(
+                        (int)std::lround(g_startAlpha + ((int)g_targetAlpha - (int)g_startAlpha) * e), 0, 255);
+                }
+                PresentAlpha(g_alpha);
+                if (g_alpha == 0 && g_targetAlpha == 0 && g_closing) {
+                    g_open = false;
+                    g_closing = false;
+                    ShowWindow(h, SW_HIDE);
+                }
             }
             return 0;
         case WM_MOUSEMOVE: {
@@ -765,6 +838,13 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE:
             Close();
             return 0;
+        case WM_DESTROY:
+            KillTimer(h, kWatchTimer);
+            KillTimer(h, kFadeTimer);
+            FreeCache();
+            g_open = false;
+            g_closing = false;
+            return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -785,19 +865,32 @@ bool EnsureWindow(HINSTANCE inst) {
 
 void Open(HINSTANCE inst, bool single, const std::wstring& key, const RECT& anchor) {
     if (!EnsureWindow(inst)) return;
-    Close();
+    KillTimer(g_wnd, kFadeTimer);
+    g_open = true;
+    g_closing = false;
     g_single = single;
     g_singleKey = key;
     g_anchor = anchor;
     g_scroll = 0;
     g_wheelRemainder = 0;
+    g_dragRow = g_hotRow = g_focus = -1;
+    g_hotPart = kNoPart;
+    g_keyboard = false;
+    g_pending.clear();
+    g_alpha = 0;
+    g_startAlpha = 0;
+    g_targetAlpha = 255;
+    g_animStart = GetTickCount64();
+    g_animDur = kFadeInMs;
     app_volume::Subscribe(g_wnd, WM_APPVOL);
-    // Shown at once (with what is known so far); the snapshot fills in through WM_APPVOL.
-    ShowWindow(g_wnd, SW_SHOW);
+    // Paint at alpha 0 before showing so the first frame never flashes stale pixels.
     Render();
+    if (!g_open || g_closing) return;
+    ShowWindow(g_wnd, SW_SHOW);
     SetForegroundWindow(g_wnd);
     SetFocus(g_wnd);
     SetTimer(g_wnd, kWatchTimer, 100, nullptr);
+    SetTimer(g_wnd, kFadeTimer, 16, nullptr);
 }
 
 }  // namespace
@@ -831,6 +924,6 @@ void ToggleApp(HINSTANCE inst, const std::wstring& key, const RECT& anchor) {
 
 void Close() { ::Close(); }
 
-bool IsOpen() { return g_wnd && IsWindowVisible(g_wnd); }
+bool IsOpen() { return g_wnd && IsWindowVisible(g_wnd) && g_open && !g_closing; }
 
 }  // namespace volume_popup
