@@ -31,6 +31,7 @@
 #include "drivers/hidpp_events.h"
 #include "hid_listener.h"
 #include "alert_rules.h"
+#include "voltage_charge.h"
 #include "devices.h"
 #include "drivers/drivers.h"
 #include "battery_history.h"
@@ -134,7 +135,7 @@ enum DeviceCmd : UINT {
     DEV_COLOR_AUTO = 24, DEV_COLOR_FIRST,                // DEV_COLOR_FIRST + 0..7: kIconColors
     DEV_COLOR_CUSTOM = DEV_COLOR_FIRST + 8,
     DEV_WARN_FIRST = 40,                                 // DEV_WARN_FIRST + 0..6: kWarnLevels
-    DEV_SEPARATE = 48, DEV_MONITOR = 49, DEV_NO_IDLE = 50,
+    DEV_SEPARATE = 48, DEV_MONITOR = 49, DEV_NO_IDLE = 50, DEV_G435_READ_DURING_AUDIO = 51,
     DEV_JOIN_FIRST = 64,                                 // DEV_JOIN_FIRST + 0..63: another device to join with
     DEV_STRIDE = 128
 };
@@ -928,10 +929,17 @@ bool IsStale(const TrayEntry& e) {
            reading_freshness::State::Stale;
 }
 
+int DisplayBatteryPercent(const TrayEntry& e) {
+    if (!e.st.connected) return e.st.showLastBatteryOffline ? e.lastPct : -1;
+    return e.st.percent >= 0 ? e.st.percent : e.lastPct;
+}
+
 std::wstring StatusText(const TrayEntry& e) {
     const auto& s = e.st;
     if (!s.connected) {
         std::wstring off = T(L"off / not connected");
+        if (int last = DisplayBatteryPercent(e); last >= 0)
+            off += L", " + TF(L"{percent}% (last known)", { { L"percent", std::to_wstring(last) } });
         if (e.lastReadingTick) off += L", " + FreshnessText(e);
         return off;
     }
@@ -1438,9 +1446,8 @@ void ApplyEntry(TrayEntry& e) {
         if (e.added) { TrayDelete(e.uid); e.added = false; }
         return;
     }
-    // Never display an old percentage as a live reading for an explicitly offline device.
-    int shown = !s.connected ? -1 : (s.percent >= 0 ? s.percent : e.lastPct);
-    bool dim = ShouldDim(s) || IsStale(e);  // a stale reading is not shown as live (PR #2143)
+    int shown = DisplayBatteryPercent(e);
+    bool dim = (!s.connected && shown >= 0) || ShouldDim(s) || IsStale(e);
     // Fully charged on power: the normal green bar instead of the blue charging one.
     bool charging = s.connected && !s.asleep && s.charging && !s.full && shown < 100;
     Accent accent = AccentFor(s);
@@ -1452,7 +1459,7 @@ void ApplyEntry(TrayEntry& e) {
                        (g_trayDeviceIcons ? L"|g" + std::to_wstring((int)s.kind) + (s.via == L"Bluetooth" ? L"b" : L"") : L"");
     if (sig != e.iconSig || !e.icon) {
         if (e.icon) DestroyIcon(e.icon);
-        e.icon = s.connected ? IconFor(shown, charging, dim, accent,
+        e.icon = (s.connected || shown >= 0) ? IconFor(shown, charging, dim, accent,
                                        g_trayDeviceIcons ? widget::DeviceGlyph(s.kind, s.via == L"Bluetooth") : 0, warn, label)
                              : RenderIcon(L"\u00D7", -1, Foreground(), Foreground(), true);
         e.iconSig = sig;
@@ -1525,9 +1532,10 @@ void UpdateWidget() {
         bool offline = !e->st.connected;
         const device_prefs::Prefs* prefs = device_prefs::Find(e->st.key);
         const bool batteryOnly = prefs && prefs->batteryOnly;
-        it.percent = offline ? -1 : (e->st.percent >= 0 ? e->st.percent : e->lastPct);
-        if (offline) it.text = L"\u00D7";  // clear status, not a stale percentage
-        else if (e->st.percent >= 0) {
+        it.percent = DisplayBatteryPercent(*e);
+        if (offline) {
+            if (it.percent < 0) it.text = L"\u00D7";
+        } else if (e->st.percent >= 0) {
             // Never present a prediction as a live measurement for asleep, charging or full devices.
             if (g_runtimeWidget && g_recordHistory && !batteryOnly && !e->st.asleep &&
                 !e->st.charging && !e->st.full)
@@ -1545,7 +1553,7 @@ void UpdateWidget() {
         }
         it.charging = !offline && !e->st.asleep && e->st.charging;
         it.full = !offline && (e->st.full || (e->st.charging && it.percent >= 100));
-        it.dim = ShouldDim(e->st) || IsStale(*e);
+        it.dim = (offline && it.percent >= 0) || ShouldDim(e->st) || IsStale(*e);
         it.low = !offline && !it.charging && it.percent >= 0 && it.percent <= device_prefs::WarnLevel(e->st.key);
         it.bluetooth = e->st.via == L"Bluetooth";
         it.wirelessLink = !offline && e->st.via.rfind(L"2.4 GHz", 0) == 0;
@@ -1649,9 +1657,22 @@ struct IdleReading { int pct; ULONGLONG at; };
 std::map<std::wstring, IdleReading> g_idlePct;
 constexpr ULONGLONG kIdlePctMaxAgeMs = 12ull * 60 * 60 * 1000;
 
+// Devices whose percent comes from their voltage (Logitech G headsets: G PRO X Wireless, G733...) read far too
+// high while charging and just after; see voltage_charge.h.
+std::map<std::wstring, voltage_charge::State> g_voltageCharge;
+
 void SmoothCharging(DeviceStatus& s) {
     if (s.percent < 0 || s.name.empty() || s.name.find(L"wireless device") != std::wstring::npos) return;
     ULONGLONG now = GetTickCount64();
+    if (s.percentFromVoltage) {
+        int shown = voltage_charge::Adjust(g_voltageCharge[s.name], s.charging, s.full, s.percent, s.millivolts,
+                                           (voltage_charge::Curve)s.chargeCurve, now);
+        if (shown != s.percent) {
+            s.percent = shown;
+            s.levelText.clear();
+        }
+        return;
+    }
     if (!s.charging) {
         g_idlePct[s.name] = { s.percent, now };
         return;
@@ -1848,7 +1869,13 @@ void OnResults(std::vector<DeviceStatus>& results) {
     g_lastPollTick = tick;
     for (auto& s : results) {
         auto& e = g_entries[s.key];
-        if (!e.uid) e.uid = StableId(s.key);
+        if (!e.uid) {
+            e.uid = StableId(s.key);
+            if (s.showLastBatteryOffline && s.percent < 0 && g_recordHistory && !device_prefs::BatteryOnly(s.key)) {
+                const auto now = static_cast<int64_t>(time(nullptr));
+                e.lastPct = battery_history::GetStore().Summarize(s.key, now - battery_history::kRetentionSeconds, now).last;
+            }
+        }
         const int previousPercent = e.st.connected && !e.st.asleep ? e.st.percent : -1;  // the last fresh reading
         e.st = s;
         if (s.percent >= 0) e.lastPct = s.percent;
@@ -2738,6 +2765,9 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
         icons.SetLast(sub, 0xE81C);  // History
         AppendMenuW(sub, MF_STRING, base + DEV_DASHBOARD, T(L"View in dashboard..."));
         icons.SetLast(sub, 0xF246);  // ViewDashboard
+        if (device_prefs::IsG435AcbDevice(k))
+            AppendMenuW(sub, MF_STRING | (device_prefs::G435ReadDuringAudio() ? MF_CHECKED : 0),
+                        base + DEV_G435_READ_DURING_AUDIO, T(L"Read battery during audio"));
         hscFor.push_back(keys.size() < HSC_MAX_DEVICES ? HeadsetControlFor(*e, hscDevices) : nullptr);
         if (hscFor.back()) AppendHeadsetSettings(sub, k, *hscFor.back(), ID_HSC_FIRST + (UINT)keys.size() * headset_settings::kSlotCount);
         AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
@@ -3348,6 +3378,15 @@ void RunMenuCommand(UINT cmd, const MenuContext& ctx) {
                 switch ((cmd - ID_DEVICE_FIRST) % DEV_STRIDE) {
                     case DEV_BATTERY_ONLY: SetBatteryOnly(key, !device_prefs::BatteryOnly(key)); break;
                     case DEV_NO_IDLE: ToggleNoIdleDisconnect(key); break;
+                    case DEV_G435_READ_DURING_AUDIO: {
+                        if (!device_prefs::IsG435AcbDevice(key)) break;
+                        const bool enabled = !device_prefs::G435ReadDuringAudio();
+                        if (enabled && !Confirm(T(L"Battery reads may briefly interrupt audio playback and the microphone. "
+                                                  L"Enable reads during audio?"))) break;
+                        device_prefs::SetG435ReadDuringAudio(enabled);
+                        PrefsChanged();
+                        break;
+                    }
                     case DEV_RESET_MEASUREMENTS: ResetMeasurements(key); break;
                     case DEV_DELETE: DeleteDevice(key); break;
                     case DEV_ICON_FILE: ChooseDeviceIcon(key); break;
@@ -3663,8 +3702,10 @@ void RequestMonitor(refresh_policy::Mode mode, std::set<std::wstring> keys) {
 std::vector<DeviceStatus> PollWithRetry() {
     std::vector<DeviceStatus> first = PollAllDevices();
     bool incomplete = first.empty();
+    // The 0ACB driver keeps its entry visible during audio deferrals and schedules its own retries.
     for (const auto& s : first)
-        if (s.connected && !s.asleep && s.percent < 0 && s.levelText.empty()) incomplete = true;
+        if (s.connected && !s.asleep && s.percent < 0 && s.levelText.empty() && !device_prefs::IsG435AcbDevice(s.key))
+            incomplete = true;
     long known = g_lastCount.load();
     if (known > 0 && (long)first.size() < known) incomplete = true;
     if (!incomplete || (first.empty() && known == 0)) {

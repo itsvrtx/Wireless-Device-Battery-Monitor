@@ -29,6 +29,8 @@ struct DeviceStatus {
     bool asleep     = false;   // receiver answered but the device is sleeping (keep last value)
     bool connected  = true;    // false: receiver present, device switched off (hidden)
     int  millivolts = 0;       // battery voltage when reported (0 = unknown)
+    bool percentFromVoltage = false;  // percent worked out from millivolts by a discharge curve
+    unsigned char chargeCurve = 0;    // voltage_charge::Curve to use while charging (0 = none)
     int  graceSec   = 0;       // keep showing the last value this long if the device stops answering
     unsigned short vid = 0;    // USB / Bluetooth HID vendor id when known (picks the brand color)
     bool unsupported = false;  // seen but no driver reads its battery: listed in the menu only (PR #2463)
@@ -36,9 +38,10 @@ struct DeviceStatus {
     bool hasCapacity = false;               // capacities below are reported by the hardware (PR #3946)
     uint32_t designCapacityMwh = 0;
     uint32_t fullChargeCapacityMwh = 0;
-    // Windows device container id ("{...}") of a game controller on a Bluetooth link, for the opt-in
-    // "Disconnect idle Bluetooth controllers"; empty for everything else.
+    // Windows device container id ("{...}") of a Bluetooth device, used to join readings from
+    // vendor drivers and Windows' Bluetooth battery service; also used to disconnect idle controllers.
     std::wstring btContainer;
+    bool showLastBatteryOffline = false;  // show the last reading, dimmed, when the receiver reports no link
 };
 
 // Drops repeats of the same device. Two nodes can describe one physical device (a mouse behind its

@@ -118,6 +118,7 @@ void PollFinalmouse(PollContext& ctx);  // Finalmouse UltralightX / Starlight X 
 void PollNinjutso(PollContext& ctx);  // Sora V2 (1915:AE1C 1K receiver, AE11 cable) and Ten / Ten Air (093A:EB01 / 093A:E020)
 void PollSprime(PollContext& ctx);    // Sprime PM1 (1915:AC1C / AD8C receivers, AC11-AC13 cable)
 void PollRawm(PollContext& ctx);      // RAWM mice (Leviathan V4, ES21, ...) and SADES Dagger (1915:23xx, RAWM HUB protocol)
+void PollBloody(PollContext& ctx);    // Bloody Wireless M-Esport mice (R72 / R73 / R76 / R77, VID 1956, E-Signal protocol)
 void PollRongyuan(PollContext& ctx);  // Rongyuan receivers (Attack Shark, Ajazz keyboards, ...)
 void PollVgnClient(PollContext& ctx);  // VGN / VXE mice and keyboards (2.4 GHz link only; runs after Kysona, AULA, ATK and Rongyuan, which claim parts of the same ids)
 
@@ -222,6 +223,9 @@ void PollArmorX(PollContext& ctx);  // BigBigWon Armor X Pro: level over Bluetoo
 void PollGenericHid(PollContext &ctx);
 void SetAutoDetectEnabled(bool on);  // the menu option; off by default
 void PollAutoDetect(PollContext& ctx);  // unclaimed devices with the exact layout of a shared protocol family
+bool HuaweiFreeBudsName(const std::wstring& name);
+void KeepHuaweiFreeBuds(const std::vector<std::uint64_t>& connected);
+bool ReadHuaweiFreeBuds(std::uint64_t addr, DeviceStatus& status);
 void PollBluetooth(PollContext &ctx);
 void PollXInput(PollContext &ctx);
 DWORD LastGamepadActivityTick();  // last XInput state change, for idle detection

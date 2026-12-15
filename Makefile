@@ -48,6 +48,8 @@ test: test-update-core test-update-win test-update-signature
 	./build/runtime_estimate_test.exe
 	$(CXX) -std=c++17 -O2 -Wall -Wextra tests/charge_estimate_test.cpp -o build/charge_estimate_test.exe
 	./build/charge_estimate_test.exe
+	$(CXX) -std=c++17 -O2 -Wall -Wextra tests/voltage_charge_test.cpp -o build/voltage_charge_test.exe
+	./build/voltage_charge_test.exe
 	$(CXX) $(CXXFLAGS) tests/status_json_test.cpp src/status_json.cpp -o build/status_json_test.exe
 	./build/status_json_test.exe
 	$(CXX) -std=c++17 -O2 -Wall tests/armorx_trend_test.cpp -o build/armorx_trend_test.exe
@@ -116,6 +118,8 @@ test: test-update-core test-update-win test-update-signature
 	./build/razer_barracuda_x_test.exe
 	$(CXX) -std=c++17 -O2 -Wall -Wextra tests/bt_session_gate_test.cpp -o build/bt_session_gate_test.exe
 	./build/bt_session_gate_test.exe
+	$(CXX) -std=c++17 -O2 -Wall -Wextra tests/huawei_freebuds_protocol_test.cpp -o build/huawei_freebuds_protocol_test.exe
+	./build/huawei_freebuds_protocol_test.exe
 	$(CXX) -std=c++17 -O2 -Wall tests/rapoo_protocol_test.cpp -o build/rapoo_protocol_test.exe
 	./build/rapoo_protocol_test.exe
 	$(CXX) -std=c++17 -O2 -Wall tests/sony_inzone_protocol_test.cpp -o build/sony_inzone_protocol_test.exe
@@ -216,10 +220,12 @@ test: test-update-core test-update-win test-update-signature
 	./build/logitech_g435_0adf_test.exe
 	$(CXX) $(CXXFLAGS) tests/logitech_c534_wake_test.cpp src/drivers/logitech.cpp -o build/logitech_c534_wake_test.exe
 	./build/logitech_c534_wake_test.exe
-	$(CXX) -std=c++17 -O2 -Wall tests/logitech_g435_0acb_driver_test.cpp -o build/logitech_g435_0acb_driver_test.exe
+	$(CXX) -std=c++17 -O2 -Wall tests/logitech_g435_0acb_driver_test.cpp -o build/logitech_g435_0acb_driver_test.exe -lole32
 	./build/logitech_g435_0acb_driver_test.exe
 	$(CXX) $(CXXFLAGS) tests/logitech_g735_driver_test.cpp src/drivers/logitech_g735.cpp -o build/logitech_g735_driver_test.exe
 	./build/logitech_g735_driver_test.exe
+	$(CXX) $(CXXFLAGS) tests/logitech_centurion_driver_test.cpp src/drivers/logitech_centurion.cpp -o build/logitech_centurion_driver_test.exe
+	./build/logitech_centurion_driver_test.exe
 	$(CXX) -std=c++17 -O2 -Wall -Isrc tests/xenta_protocol_test.cpp src/drivers/xenta_protocol.cpp -o build/xenta_protocol_test.exe
 	./build/xenta_protocol_test.exe
 	$(CXX) -std=c++17 -O2 -Wall -Wextra tests/coarse_level_test.cpp -o build/coarse_level_test.exe
@@ -268,6 +274,10 @@ test: test-update-core test-update-win test-update-signature
 	./build/roccat_xp_air_test.exe
 	$(CXX) -std=c++17 -O2 -Wall -Wextra tests/glorious_model_i2_test.cpp -o build/glorious_model_i2_test.exe
 	./build/glorious_model_i2_test.exe
+	$(CXX) -std=c++17 -O2 -Wall -Wextra tests/bloody_protocol_test.cpp -o build/bloody_protocol_test.exe
+	./build/bloody_protocol_test.exe
+	$(CXX) $(CXXFLAGS) tests/bloody_driver_test.cpp src/drivers/bloody.cpp -o build/bloody_driver_test.exe
+	./build/bloody_driver_test.exe
 
 test-update-core:
 	@mkdir -p build

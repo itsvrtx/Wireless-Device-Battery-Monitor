@@ -158,7 +158,7 @@ bool ReadBattery20(Hidpp& h, BYTE idx, USHORT pid, DeviceStatus& s) {
         if (h.Call(idx, f, 0, {}, p) && p.size() >= 3) {
             int st = p[2];
             s.charging = st >= 1 && st <= 4;
-            s.full = st == 3;  // charging complete
+            s.full = st == 3;
             s.percent = p[0] <= 100 ? p[0] : -1;
             if (s.percent == 0 && st == 3) s.percent = 100;
             return true;
@@ -168,7 +168,7 @@ bool ReadBattery20(Hidpp& h, BYTE idx, USHORT pid, DeviceStatus& s) {
         if (h.Call(idx, f, 0, {}, p) && p.size() >= 3) {
             s.millivolts = (p[0] << 8) | p[1];
             s.charging = (p[2] & 0x80) != 0;
-            if (s.millivolts) s.percent = LiIonPercent(s.millivolts);
+            if (s.millivolts) { s.percent = LiIonPercent(s.millivolts); s.percentFromVoltage = true; }
             return true;
         }
     }
@@ -176,7 +176,9 @@ bool ReadBattery20(Hidpp& h, BYTE idx, USHORT pid, DeviceStatus& s) {
         if (h.Call(idx, f, 0, {}, p) && p.size() >= 3) {
             s.millivolts = (p[0] << 8) | p[1];
             s.charging = p[2] == 0x03;
-            if (s.millivolts) s.percent = HeadsetPercent(pid, s.millivolts);
+            if (s.millivolts) { s.percent = HeadsetPercent(pid, s.millivolts); s.percentFromVoltage = true; }
+            // G HUB has a charging curve for the PRO X Wireless (pro_x_wireless_headset_battery.xml).
+            if (pid == 0x0AAA || pid == 0x0ABA) s.chargeCurve = 1;  // voltage_charge::Curve::ProXWireless
             return true;
         }
     }
@@ -302,6 +304,7 @@ bool PollLogitechDevice(PollContext& ctx, USHORT pid, const std::vector<const Hi
         s.via = idx == 0xFF ? L"USB / Bluetooth" : L"Logitech receiver";
         s.graceSec = idx == 0xFF ? 0 : 1800;  // receiver devices drop off the link while sleeping
         s.kind = passthrough ? DeviceKind::Mouse : GuessKind(s.name);
+        if (bluetooth) s.btContainer = HidContainer(path);
 
         // Logi Bolt (BLE-based) keyboards/mice can take ~600-800 ms to wake from BLE peripheral
         // latency on the initial ping when idle, whereas empty or offline receiver slots immediately

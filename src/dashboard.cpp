@@ -308,13 +308,13 @@ void TriggerViewEntrance(HWND w) {
 
 std::wstring KindToString(DeviceKind k) {
     switch (k) {
-        case DeviceKind::Mouse: return L"Mouse";
-        case DeviceKind::Headset: return L"Headset";
-        case DeviceKind::Keyboard: return L"Keyboard";
-        case DeviceKind::Gamepad: return L"Gamepad";
-        case DeviceKind::Phone: return L"Phone";
-        case DeviceKind::Microphone: return L"Microphone";
-        default: return L"Device";
+        case DeviceKind::Mouse: return T(L"Mouse");
+        case DeviceKind::Headset: return T(L"Headset");
+        case DeviceKind::Keyboard: return T(L"Keyboard");
+        case DeviceKind::Gamepad: return T(L"Gamepad");
+        case DeviceKind::Phone: return T(L"Phone");
+        case DeviceKind::Microphone: return T(L"Microphone");
+        default: return T(L"Device");
     }
 }
 
@@ -1174,7 +1174,7 @@ void Show(HWND owner) {
     RECT bounds{ 0, 0, 960, 680 };
     AdjustWindowRectEx(&bounds, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW);
 
-    g_dashWnd = CreateWindowExW(WS_EX_APPWINDOW, kDashboardClass, L"BatteryHub Dashboard",
+    g_dashWnd = CreateWindowExW(WS_EX_APPWINDOW, kDashboardClass, T(L"BatteryHub Dashboard"),
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                 bounds.right - bounds.left, bounds.bottom - bounds.top,
                                 owner, nullptr, inst, nullptr);
